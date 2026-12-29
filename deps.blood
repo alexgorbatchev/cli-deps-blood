@@ -113,6 +113,23 @@ pub fn ensure(dependency: Dependency, bin_dir: str, permission: InstallPermissio
 
 pub fn install(dependency: Dependency, bin_dir: str, permission: InstallPermission) -> Report
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    apply_installer(dependency, bin_dir, permission, .Install)?
+}
+
+/// Explicitly update a dependency and verify the result, even if it was already ready.
+pub fn update(dependency: Dependency, bin_dir: str, permission: InstallPermission) -> Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    apply_installer(dependency, bin_dir, permission, .Update)?
+}
+
+@derive(Copy)
+priv enum PackageAction {
+    Install
+    Update
+}
+
+priv fn apply_installer(dependency: Dependency, bin_dir: str, permission: InstallPermission, action: PackageAction) -> Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if permission != .AllowInstall { fail Error.InstallDenied }
     require_segment(dependency.name, "dependency name")?
     require_directory(bin_dir)?
@@ -125,7 +142,7 @@ pub fn install(dependency: Dependency, bin_dir: str, permission: InstallPermissi
         .Release(release) => {
             install_release(release, dependency, bin_dir)?
         },
-        .Package { name } => install_package(name)?,
+        .Package { name } => run_package_manager(name, action)?,
     }
     let report = verify(dependency, bin_dir)?
     if !report.satisfied() { fail Error.Unsatisfied { name: dependency.name.clone() } }
@@ -187,16 +204,36 @@ priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
     info.kind == .File && (std.os.windows() || (info.mode & 0o111u16) != 0)
 }
 
-priv fn install_package(name: str)
+priv fn package_commands(os: str, action: PackageAction) -> Vec<(str, Vec<str>)> {
+    match (os, action) {
+        ("macos", .Install) => [("brew", ["install"])],
+        ("macos", .Update) => [("brew", ["upgrade"])],
+        ("linux", .Install) => [
+            ("apt-get", ["install", "-y"]), ("pacman", ["-S", "--noconfirm"]), ("dnf", ["install", "-y"]),
+        ],
+        ("linux", .Update) => [
+            ("apt-get", ["install", "--only-upgrade", "-y"]),
+            ("pacman", ["-S", "--needed", "--noconfirm"]),
+            ("dnf", ["upgrade", "-y"]),
+        ],
+        ("windows", .Install) => [
+            ("winget", ["install", "--exact", "--id"]), ("choco", ["install", "-y"]),
+        ],
+        ("windows", .Update) => [
+            ("winget", ["upgrade", "--exact", "--id"]), ("choco", ["upgrade", "-y"]),
+        ],
+        _ => [],
+    }
+}
+
+priv fn run_package_manager(name: str, action: PackageAction)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     require_segment(name, "package name")?
-    let commands: Vec<(str, Vec<str>)> = if std.os.macos() {
-        [("brew", ["install"])]
-    } else if std.os.linux() {
-        [("apt-get", ["install", "-y"]), ("pacman", ["-S", "--noconfirm"]), ("dnf", ["install", "-y"])]
-    } else if std.os.windows() {
-        [("winget", ["install", "--exact", "--id"]), ("choco", ["install", "-y"])]
-    } else { [] }
+    let os = if std.os.macos() { "macos" }
+        else if std.os.linux() { "linux" }
+        else if std.os.windows() { "windows" }
+        else { "" }
+    let commands = package_commands(os, action)
     for entry in commands {
         let (program, args) = entry
         if std.sys.which(program, .BinaryOnly) is .Some(path) {

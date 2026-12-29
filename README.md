@@ -24,11 +24,14 @@ Pass a `Dependency` with a name, minimum version, optional version arguments, an
 | `ensure(dep, dir, .CheckOnly)` | Return the current report without installing. |
 | `ensure(dep, dir, .AllowInstall)` | Install only if the dependency is unsatisfied, then recheck. |
 | `install(dep, dir, .AllowInstall)` | Install or replace a dependency, then recheck. |
+| `update(dep, dir, .AllowInstall)` | Explicitly update a dependency, even if its current version meets the minimum, then recheck. For a release installer, pass the release you want to install. |
 | `latest_tag(channel)` | Resolve the latest release tag from the release-page HEAD redirect. |
 | `standard_release`, `yt_dlp_release` | Build a platform-specific release specification for a resolved tag. |
 | `meets_minimum`, `version_banner` | Compare numeric, calendar and prerelease versions, and parse common tool banners. Recognized development snapshots satisfy numeric minimums. |
 
-The CLI owns prompts and consent. Pass `.AllowInstall` only after the user grants permission. A package installer uses the first supported package manager on PATH and inherits the current account's privileges. It passes the package name as one argument, without a shell or privilege elevation.
+The CLI owns prompts and consent. Pass `.AllowInstall` only after the user grants permission. Both explicit actions return `InstallDenied` with `.CheckOnly`. A package installer uses the first supported package manager on PATH and inherits the current account's privileges. It passes the package name as one argument, without a shell or privilege elevation.
+
+Package updates use Homebrew, DNF, WinGet or Chocolatey's `upgrade` command, APT's `install --only-upgrade`, or pacman's `-S --needed` against its existing package database. On Linux the preference is APT, pacman, then DNF. On Windows it is WinGet, then Chocolatey. Provider failures are returned without trying another manager. A successful action returns the version and path selected by the usual verification rules. Use `install` when a package is missing, since some providers upgrade only installed packages.
 
 For releases, choose a pinned `.Sha256(...)` digest or a `.Manifest("checksums.txt")` asset from the same release. A pinned digest provides independent integrity when obtained through a trusted channel. A release manifest relies on trust in the release publisher. Use an approved release origin. Dependencies on `curl` and `openssl` are resolved through PATH. Production HTTPS uses curl's certificate verification, HTTPS-only redirects and bounded requests. Explicit loopback HTTP supports local fixtures without redirects for asset downloads.
 
@@ -38,6 +41,6 @@ This library exposes explicit executable paths. CLI consumers supply those paths
 
 ## Development
 
-Run `just setup` and `just check` with Blood 0.0.25. Tests use synthetic archives and a loopback HTTP fixture. The POSIX integration tests require Python 3, curl, and OpenSSL. Platform mapping is tested as data, and filesystem/process integration runs on the host.
+Run `just setup` and `just check` with Blood 0.0.25. Tests use synthetic archives, a loopback HTTP fixture and fixture package managers on an isolated PATH. The POSIX integration tests require Python 3, curl, and OpenSSL. Platform mapping is tested as data, and filesystem/process integration runs on the host.
 
 MIT. See [LICENSE](LICENSE).

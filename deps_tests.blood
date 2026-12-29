@@ -52,6 +52,101 @@ test "platform names and release input validation" {
     }
 }
 
+test "package manager commands keep host precedence and target one package" {
+    assert package_commands("macos", .Install) == [("brew", ["install"])]
+    assert package_commands("macos", .Update) == [("brew", ["upgrade"])]
+    assert package_commands("linux", .Install) == [
+        ("apt-get", ["install", "-y"]), ("pacman", ["-S", "--noconfirm"]), ("dnf", ["install", "-y"]),
+    ]
+    assert package_commands("linux", .Update) == [
+        ("apt-get", ["install", "--only-upgrade", "-y"]),
+        ("pacman", ["-S", "--needed", "--noconfirm"]),
+        ("dnf", ["upgrade", "-y"]),
+    ]
+    assert package_commands("windows", .Install) == [
+        ("winget", ["install", "--exact", "--id"]), ("choco", ["install", "-y"]),
+    ]
+    assert package_commands("windows", .Update) == [
+        ("winget", ["upgrade", "--exact", "--id"]), ("choco", ["upgrade", "-y"]),
+    ]
+    assert package_commands("other", .Update).is_empty()
+}
+
+@target(os: "macos", os: "linux")
+test "package install and update require permission and recheck the selected executable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli-deps-package")?
+        defer { try { std.r#test.TempDir.close(move temp)? } catch { _ => { assert false } } }
+        let providers = temp.join("providers")?
+        let bin = temp.join("managed")?
+        std.sys.Fs.make_dir_all(providers)?
+        let manager = if std.os.macos() { "brew" } else { "apt-get" }
+        let provider = std.path.join(providers, manager)
+        let log = "${provider}.args"
+        let exe = std.path.join(providers, "fixture-tool")
+        let version = "${exe}.version"
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$$@\" > \"$$0.args\"\n[ ! -f \"$$0.fail\" ] || exit 7\ncase \"$$1 $$2\" in\n  upgrade\\ *|install\\ --only-upgrade) printf '3.0\\n' ;;\n  install\\ *) printf '2.0\\n' ;;\n  *) exit 8 ;;\nesac > '${version}'\n"
+        write_new(provider, std.bytes.of_str(script), 0o755)?
+        let tool = "#!/bin/sh\n[ \"$$1\" = '-version' ] || exit 9\nread v < \"$$0.version\" || exit 10\nprintf 'fixture-tool version %s\\n' \"$$v\"\n"
+        write_new(exe, std.bytes.of_str(tool), 0o755)?
+        let dep = Dependency {
+            name: "fixture-tool", minimum: "2", version_args: ["-version"], installer: .Package { name: "fixture.pkg" },
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", providers)
+            assert ensure(dep, bin, .CheckOnly)?.status is .Unreadable
+            let install_denied = try { install(dep, bin, .CheckOnly)?; false } catch {
+                Error.InstallDenied => true, error => fail error,
+            }
+            let update_denied = try { update(dep, bin, .CheckOnly)?; false } catch {
+                Error.InstallDenied => true, error => fail error,
+            }
+            assert install_denied && update_denied
+            let invalid = dep.clone()
+            invalid.installer = .Package { name: "--all" }
+            let rejected = try { update(invalid, bin, .AllowInstall)?; false } catch {
+                Error.InvalidInput { field } => field == "package name", error => fail error,
+            }
+            assert rejected
+            assert !std.sys.Fs.exists(log)?
+
+            let installed = install(dep, bin, .AllowInstall)?
+            assert installed.path == .Some(exe.clone())
+            assert installed.version == .Some("2.0")
+            let expected_install = if std.os.macos() { "install\nfixture.pkg\n" } else { "install\n-y\nfixture.pkg\n" }
+            assert std.sys.Fs.read_text(log)? == expected_install
+            assert ensure(dep, bin, .AllowInstall)?.version == .Some("2.0")
+
+            let updated = update(dep, bin, .AllowInstall)?
+            assert updated.path == .Some(exe.clone())
+            assert updated.version == .Some("3.0")
+            let expected_update = if std.os.macos() { "upgrade\nfixture.pkg\n" }
+                else { "install\n--only-upgrade\n-y\nfixture.pkg\n" }
+            assert std.sys.Fs.read_text(log)? == expected_update
+
+            let strict = dep.clone()
+            strict.minimum = "4"
+            let stale = try { update(strict, bin, .AllowInstall)?; false } catch {
+                Error.Unsatisfied { .. } => true, error => fail error,
+            }
+            assert stale
+
+            write_new("${provider}.fail", std.bytes.of_str(""), 0o600)?
+            let failed = try { update(dep, bin, .AllowInstall)?; false } catch {
+                Error.CommandFailed { program } => program == provider, error => fail error,
+            }
+            assert failed
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", temp.path())
+            let no_manager = try { update(dep, bin, .AllowInstall)?; false } catch {
+                Error.UnsupportedPlatform => true, error => fail error,
+            }
+            assert no_manager
+        }
+    }
+}
+
 test "archive paths are relative portable names and link targets stay within the tree" {
     assert archive_path("./bin/tool", false)? == "bin/tool"
     assert archive_path("bin/", true)? == "bin"
@@ -164,7 +259,7 @@ test "explicit permission and verified loopback releases preserve the last worki
         raw.asset = "raw"
         raw.archive = .Raw
         dep.installer = .Release(move raw)
-        assert install(dep, bin, .AllowInstall)?.satisfied()
+        assert update(dep, bin, .AllowInstall)?.satisfied()
         assert executable(dep, bin)? != new_path
     }
 }

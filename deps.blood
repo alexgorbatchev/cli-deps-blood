@@ -13,6 +13,7 @@ pub enum Error {
     ReleaseFailed
     ChecksumMismatch
     BadArchive
+    Cancelled
 }
 
 pub struct Dependency {
@@ -69,57 +70,72 @@ pub fn managed_bin_dir(app: str) -> str
     std.path.join(std.path.join(std.path.join(home, ".local/share"), app), "bin")
 }
 
-pub fn verify(dependency: Dependency, bin_dir: str) -> Report
+pub fn verify(dependency: Dependency, bin_dir: str, cancel: Option<view std.tasks.CancelSource> = .None) -> Report
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    check_cancel(cancel)?
+    validate_dependency(dependency, bin_dir)?
+    let managed = managed_executable(dependency.name, bin_dir)
+    verify_candidates(dependency, managed, cancel)?
+}
+
+priv fn validate_dependency(dependency: Dependency, bin_dir: str) fails { Error } {
     require_segment(dependency.name, "dependency name")?
     require_directory(bin_dir)?
     if parse_version(dependency.minimum).is_none() {
         fail Error.InvalidInput { field: "minimum version" }
     }
     for arg in dependency.version_args { require_arg(arg)? }
+}
+
+priv fn verify_candidates(dependency: Dependency, managed: Option<str>, cancel: Option<view std.tasks.CancelSource>) -> Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    check_cancel(cancel)?
     let global = std.sys.which(dependency.name, .BinaryOnly)
-    let managed = managed_executable(dependency.name, bin_dir)
-    let initial = check_candidate(dependency, global)?
+    let initial = check_candidate(dependency, global, cancel)?
     if initial.satisfied() { return move initial }
     if managed is .Some(path) {
         if (initial.path ?? "") == path { return move initial }
-        let fallback = check_candidate(dependency, .Some(path.clone()))?
+        let fallback = check_candidate(dependency, .Some(path.clone()), cancel)?
         if fallback.satisfied() || initial.status is .Missing { return move fallback }
     }
     move initial
 }
 
-pub fn verify_all(dependencies: [Dependency], bin_dir: str) -> Vec<Report>
+pub fn verify_all(dependencies: [Dependency], bin_dir: str, cancel: Option<view std.tasks.CancelSource> = .None) -> Vec<Report>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    check_cancel(cancel)?
     let reports = Vec.new<Report>()
-    for dependency in dependencies { reports.push(verify(dependency, bin_dir)?) }
+    for dependency in dependencies { reports.push(verify(dependency, bin_dir, cancel)?) }
     move reports
 }
 
-pub fn executable(dependency: Dependency, bin_dir: str) -> str
+pub fn executable(dependency: Dependency, bin_dir: str, cancel: Option<view std.tasks.CancelSource> = .None) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
-    let report = verify(dependency, bin_dir)?
+    let report = verify(dependency, bin_dir, cancel)?
     if report.satisfied() && report.path is .Some(path) { return path.clone() }
     fail Error.Unsatisfied { name: dependency.name.clone() }
 }
 
 /// Check and optionally repair one dependency. Recheck after an authorized installation.
-pub fn ensure(dependency: Dependency, bin_dir: str, permission: InstallPermission) -> Report
+pub fn ensure(dependency: Dependency, bin_dir: str, permission: InstallPermission,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> Report
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let report = verify(dependency, bin_dir)?
+    let report = verify(dependency, bin_dir, cancel)?
     if report.satisfied() || permission == .CheckOnly { return move report }
-    install(dependency, bin_dir, permission)?
+    install(dependency, bin_dir, permission, cancel)?
 }
 
-pub fn install(dependency: Dependency, bin_dir: str, permission: InstallPermission) -> Report
+pub fn install(dependency: Dependency, bin_dir: str, permission: InstallPermission,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> Report
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    apply_installer(dependency, bin_dir, permission, .Install)?
+    apply_installer(dependency, bin_dir, permission, .Install, cancel)?
 }
 
 /// Explicitly update a dependency and verify the result, even if it was already ready.
-pub fn update(dependency: Dependency, bin_dir: str, permission: InstallPermission) -> Report
+pub fn update(dependency: Dependency, bin_dir: str, permission: InstallPermission,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> Report
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    apply_installer(dependency, bin_dir, permission, .Update)?
+    apply_installer(dependency, bin_dir, permission, .Update, cancel)?
 }
 
 @derive(Copy)
@@ -128,29 +144,31 @@ priv enum PackageAction {
     Update
 }
 
-priv fn apply_installer(dependency: Dependency, bin_dir: str, permission: InstallPermission, action: PackageAction) -> Report
+priv fn apply_installer(dependency: Dependency, bin_dir: str, permission: InstallPermission,
+    action: PackageAction, cancel: Option<view std.tasks.CancelSource>) -> Report
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if permission != .AllowInstall { fail Error.InstallDenied }
-    require_segment(dependency.name, "dependency name")?
-    require_directory(bin_dir)?
-    if parse_version(dependency.minimum).is_none() {
-        fail Error.InvalidInput { field: "minimum version" }
-    }
-    for arg in dependency.version_args { require_arg(arg)? }
+    check_cancel(cancel)?
+    validate_dependency(dependency, bin_dir)?
     match dependency.installer {
         .None => fail Error.NoInstaller { name: dependency.name.clone() },
-        .Release(release) => {
-            install_release(release, dependency, bin_dir)?
+        .Release(release) => install_release(release, dependency, bin_dir, cancel)?,
+        .Package { name } => {
+            run_package_manager(name, action, cancel)?
+            let report = verify(dependency, bin_dir, cancel)?
+            require_satisfied(report)?
+            move report
         },
-        .Package { name } => run_package_manager(name, action)?,
     }
-    let report = verify(dependency, bin_dir)?
-    if !report.satisfied() { fail Error.Unsatisfied { name: dependency.name.clone() } }
-    move report
 }
 
-priv fn check_candidate(dependency: Dependency, candidate: Option<str>) -> Report
+priv fn require_satisfied(report: Report) fails { Error } {
+    if !report.satisfied() { fail Error.Unsatisfied { name: report.name.clone() } }
+}
+
+priv fn check_candidate(dependency: Dependency, candidate: Option<str>, cancel: Option<view std.tasks.CancelSource>) -> Report
     needs { std.sys.Process } fails { Error } {
+    check_cancel(cancel)?
     let report = Report {
         name: dependency.name.clone(), minimum: dependency.minimum.clone(),
         path: candidate.clone(), version: .None, status: .Missing,
@@ -159,7 +177,7 @@ priv fn check_candidate(dependency: Dependency, candidate: Option<str>) -> Repor
     let command = std.sys.command(path)
     command.args = dependency.version_args.clone()
     command.timeout_ns = 10000000000u64
-    let result = try { run(command, 65536)? } catch {
+    let result = try { run(command, 65536, cancel)? } catch {
         Error.CommandFailed { .. } => {
             report.status = .Unreadable
             return move report
@@ -226,7 +244,7 @@ priv fn package_commands(os: str, action: PackageAction) -> Vec<(str, Vec<str>)>
     }
 }
 
-priv fn run_package_manager(name: str, action: PackageAction)
+priv fn run_package_manager(name: str, action: PackageAction, cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     require_segment(name, "package name")?
     let os = if std.os.macos() { "macos" }
@@ -241,22 +259,16 @@ priv fn run_package_manager(name: str, action: PackageAction)
             command.args = args.clone()
             command.args.push(name.clone())
             command.timeout_ns = 300000000000u64
-            run(command, 1048576)?
+            // Once admitted, let the system transaction finish before observing cancellation.
+            check_cancel(cancel)?
+            let result = try run(command, 1048576, .None)
+            check_cancel(cancel)?
+            result?
             return
         }
     }
+    check_cancel(cancel)?
     fail Error.UnsupportedPlatform
-}
-
-priv fn run(command: std.sys.Command, limit: u64) -> std.sys.BytesOutput
-    needs { std.sys.Process } fails { Error } {
-    let result = try { std.sys.run_bytes(command, limit)? } catch {
-        _ => fail Error.CommandFailed { program: command.program.clone() },
-    }
-    if !result.truncated && !result.timed_out && result.status is .Code { code: 0 } {
-        return move result
-    }
-    fail Error.CommandFailed { program: command.program.clone() }
 }
 
 priv fn absolute(path: str) -> bool {

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT
 namespace cli_deps
 
-priv fn unpack(release: Release, bytes: [u8], stage: str, dest: str)
+priv fn unpack(release: Release, bytes: [u8], stage: str, dest: str, cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check_cancel(cancel)?
     match release.archive {
         .Raw => {
             if bytes.is_empty() { fail Error.BadArchive }
             write_new(dest, bytes, 0o755)?
         },
-        .Zip => unpack_zip(release.entry, bytes, stage, dest, false)?,
-        .ZipTree => unpack_zip(release.entry, bytes, stage, dest, true)?,
-        .TarGzip => unpack_tar(release.entry, bytes, dest)?,
+        .Zip => unpack_zip(release.entry, bytes, stage, dest, false, cancel)?,
+        .ZipTree => unpack_zip(release.entry, bytes, stage, dest, true, cancel)?,
+        .TarGzip => unpack_tar(release.entry, bytes, dest, cancel)?,
     }
 }
 
@@ -69,7 +70,8 @@ priv fn safe_link(path: str, target: str) -> bool {
     true
 }
 
-priv fn unpack_zip(wanted: str, data: [u8], stage: str, dest: str, tree: bool)
+priv fn unpack_zip(wanted: str, data: [u8], stage: str, dest: str, tree: bool,
+    cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let opts = zip.Options {
         max_archive_bytes: DOWNLOAD_LIMIT, max_entries: 20000,
@@ -84,6 +86,7 @@ priv fn unpack_zip(wanted: str, data: [u8], stage: str, dest: str, tree: bool)
     let links = Vec.new<PendingLink>()
     let found = false
     for at in 0..entries.len() {
+        check_cancel(cancel)?
         let entry = entries[at]
         let mode = entry.external_attrs >> 16
         let kind = mode & 0o170000
@@ -105,6 +108,7 @@ priv fn unpack_zip(wanted: str, data: [u8], stage: str, dest: str, tree: bool)
         if kind == 0o120000 && (!tree || selected || entry.uncompressed_size > 4096) { fail Error.BadArchive }
         if !tree && !selected { continue }
         let bytes = try { archive.bytes_at(at, opts)? } catch { _ => fail Error.BadArchive }
+        check_cancel(cancel)?
         if tree {
             let parent = try { std.path.parent(path)? } catch { _ => fail Error.BadArchive }
             std.sys.Fs.make_dir_all(parent)?
@@ -121,9 +125,13 @@ priv fn unpack_zip(wanted: str, data: [u8], stage: str, dest: str, tree: bool)
     }
     if !found { fail Error.BadArchive }
     // Create links only after every file and link parent is in place, then check all chains.
-    for link in links { std.sys.Fs.symlink(link.target, link.path)? }
+    for link in links {
+        check_cancel(cancel)?
+        std.sys.Fs.symlink(link.target, link.path)?
+    }
     let root = std.sys.Fs.resolve(stage)?
     for link in links {
+        check_cancel(cancel)?
         let resolved = try { std.sys.Fs.resolve(link.path)? } catch { _ => fail Error.BadArchive }
         if !std.path.is_under_in(std.path.host_flavor(), resolved, root)
             || !std.sys.Fs.exists(resolved)? {
@@ -132,11 +140,12 @@ priv fn unpack_zip(wanted: str, data: [u8], stage: str, dest: str, tree: bool)
     }
 }
 
-priv fn unpack_tar(wanted: str, bytes: [u8], dest: str)
+priv fn unpack_tar(wanted: str, bytes: [u8], dest: str, cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let payload = try { std.compress.gzip.decompress(bytes, EXPANDED_LIMIT)? } catch {
         _ => fail Error.BadArchive,
     }
+    check_cancel(cancel)?
     let options = tar.Options { max_entry_bytes: DOWNLOAD_LIMIT, max_tracked_paths: 20000 }
     let reader = tar.Reader.with_options(options)
     reader.push(payload)
@@ -145,6 +154,7 @@ priv fn unpack_tar(wanted: str, bytes: [u8], dest: str)
     let found = false
     let data = std.bytes.Bytes.new()
     loop {
+        check_cancel(cancel)?
         let step = try { reader.next()? } catch { _ => fail Error.BadArchive }
         match step {
             .Entry { header } => {

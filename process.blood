@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT
+namespace cli_deps
+
+priv const CANCEL_POLL_NS: u64 = 20000000
+
+priv fn check_cancel(cancel: Option<view std.tasks.CancelSource>) fails { Error } {
+    if cancel is .Some(source) {
+        if source.is_cancelled() || std.tasks.scope_cancelled() { fail Error.Cancelled }
+    }
+}
+
+priv fn run(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { Error } {
+    check_cancel(cancel)?
+    let result = try {
+        if cancel.is_none() { std.sys.run_bytes(command, limit)? }
+        else { capture(command, limit, cancel)? }
+    } catch {
+        std.sys.IoError { .. } => {
+            check_cancel(cancel)?
+            fail Error.CommandFailed { program: command.program.clone() }
+        },
+        error => fail error,
+    }
+    check_cancel(cancel)?
+    if !result.truncated && !result.timed_out && result.status is .Code { code: 0 } {
+        return move result
+    }
+    fail Error.CommandFailed { program: command.program.clone() }
+}
+
+priv fn capture(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>)
+    -> std.sys.BytesOutput from {} needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let deadline = std.perf.now_ns().saturating_add(command.timeout_ns)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    while !stdout_eof || !stderr_eof {
+        check_cancel(cancel)?
+        let remaining = deadline.saturating_sub(std.perf.now_ns())
+        if remaining == 0 { return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true } }
+        let slice = std.num.min(remaining, CANCEL_POLL_NS)
+        if !stdout_eof {
+            stdout_eof = try { child.read_stdout_within(mut stdout, slice)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if !stderr_eof {
+            // Drain the sibling stream after each stdout read, including bytes buffered by the runner.
+            let wait = if stdout_eof { slice } else { 0u64 }
+            stderr_eof = try { child.read_stderr_within(mut stderr, wait)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if stdout.len() > limit || stderr.len() > limit {
+            return std.sys.BytesOutput { status: .Unknown, stdout: [], truncated: true }
+        }
+    }
+    loop {
+        check_cancel(cancel)?
+        let remaining = deadline.saturating_sub(std.perf.now_ns())
+        if remaining == 0 { return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true } }
+        if child.wait_within(std.num.min(remaining, CANCEL_POLL_NS))? is .Some(status) {
+            return std.sys.BytesOutput {
+                status, stdout: std.bytes.Bytes.into_vec(move stdout), stderr: std.bytes.Bytes.into_vec(move stderr),
+            }
+        }
+    }
+}

@@ -1,0 +1,291 @@
+namespace cli_deps
+
+priv fn await_marker(path: str, timeout_ns: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns().saturating_add(timeout_ns)
+    while std.perf.now_ns() < deadline {
+        if std.sys.Fs.exists(path)? { return true }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn cancel_at_marker(path: str, source: std.tasks.CancelSource) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    defer source.cancel()
+    await_marker(path, 3000000000)?
+}
+
+priv fn cancel_manager(root: str, source: std.tasks.CancelSource) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let started = await_marker(std.path.join(root, "started"), 3000000000)?
+    source.cancel()
+    // A runner that kills the manager on cancellation cannot reach its finished marker.
+    std.time.sleep(std.time.millis(150))
+    std.sys.write_text(std.path.join(root, "continue"), "")?
+    started
+}
+
+priv fn fixture_script(python: str, fixture: str, mode: str, root: str) -> str {
+    "#!/bin/sh\nexec '${python}' '${fixture}' '${mode}' '${root}'\n"
+}
+
+priv fn assert_unlocked(python: str, fixture: str, root: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(python)
+    command.args = [fixture.clone(), "unlocked", root.clone()]
+    command.timeout_ns = 1000000000
+    let deadline = std.perf.now_ns() + 1000000000
+    while std.perf.now_ns() < deadline {
+        if std.sys.run_bytes(command, 4096)?.status is .Code { code: 0 } { return }
+    }
+    assert false
+}
+
+@target(os: "macos", os: "linux")
+test "live cancellation runner preserves stderr and enforces output and time limits" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let cmd = std.sys.command("/bin/sh")
+        cmd.timeout_ns = 1000000000
+        cmd.args = ["-c", "printf '2.1.0\n' >&2"]
+        let output = run(cmd, 16, .Some(cancel))?
+        assert output.stdout.is_empty()
+        assert std.text.from_utf8_lossy(output.stderr[..]) == "2.1.0\n"
+        cmd.args = ["-c", "printf '0123456789' >&2"]
+        assert (try run(cmd, 8, .Some(cancel))) is .Err(Error.CommandFailed { .. })
+        cmd.args = ["-c", "exec /bin/sleep 5"]
+        cmd.timeout_ns = 100000000
+        let start = std.perf.now_ns()
+        assert (try run(cmd, 16, .Some(cancel))) is .Err(Error.CommandFailed { .. })
+        assert std.perf.now_ns() - start < 1000000000
+        assert !cancel.is_cancelled()
+    }
+}
+
+@target(os: "macos", os: "linux")
+test "live cancellation interrupts the initial probe and skips fallback and installation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("cli-deps-cancel-probe")?
+        defer std.r#test.TempDir.close(move temp)?
+        let python = tool("python3")?
+        let fixture = std.sys.Fs.resolve("tests/cancellation_fixture.py")?
+        let root = temp.path()
+        let global = temp.join("global")?
+        let bin = temp.join("bin")?
+        std.sys.Fs.make_dir_all(global)?
+        std.sys.Fs.make_dir_all(bin)?
+        let dep = Dependency { name: "fixture-tool", minimum: "2", installer: .Package { name: "fixture.pkg" } }
+        let exe = std.path.join(global, dep.name)
+        write_new(exe, std.bytes.of_str(fixture_script(python, fixture, "block", root)), 0o755)?
+        let fallback = std.path.join(bin, dep.name)
+        let marker = temp.join("fallback")?
+        write_new(fallback, std.bytes.of_str("#!/bin/sh\n: > '${marker}'\nprintf '3.0\\n'\n"), 0o755)?
+        let manager = if std.os.macos() { "brew" } else { "apt-get" }
+        let invoked = temp.join("manager")?
+        write_new(std.path.join(global, manager), std.bytes.of_str("#!/bin/sh\n: > '${invoked}'\n"), 0o755)?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", global)
+            scope {
+                let started = temp.join("started")?
+                let watcher = fork { cancel_at_marker(started, cancel)? }
+                let start = std.perf.now_ns()
+                let failure = try { ensure(dep, bin, .AllowInstall, .Some(cancel))?; Option.None<Error> } catch {
+                    std.sys.IoError { .. } => .None,
+                    error => .Some(error),
+                }
+                let elapsed = std.perf.now_ns() - start
+                assert std.tasks.Task.join(move watcher)?
+                assert failure is .Some(Error.Cancelled {})
+                assert elapsed < 2500000000
+            }
+            assert !std.sys.Fs.exists(marker)?
+            assert !std.sys.Fs.exists(invoked)?
+            assert try { verify_all([], bin, .Some(cancel))?; false } catch {
+                Error.Cancelled => true, error => fail error,
+            }
+            assert try { executable(dep, bin, .Some(cancel))?; false } catch {
+                Error.Cancelled => true, error => fail error,
+            }
+        }
+        assert_unlocked(python, fixture, root)?
+    }
+}
+
+@target(os: "macos", os: "linux")
+test "live cancellation skips package admission or waits for the managed transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("cli-deps-cancel-package")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let python = tool("python3")?
+        let fixture = std.sys.Fs.resolve("tests/cancellation_fixture.py")?
+        let provider = temp.join(if std.os.macos() { "brew" } else { "apt-get" })?
+        write_new(provider, std.bytes.of_str(fixture_script(python, fixture, "manager", root)), 0o755)?
+        let dep = Dependency { name: "fixture-tool", minimum: "2", installer: .Package { name: "fixture.pkg" } }
+        let probe = temp.join("probed")?
+        write_new(temp.join(dep.name)?, std.bytes.of_str("#!/bin/sh\n: > '${probe}'\nprintf '2.1.0\\n'\n"), 0o755)?
+        let pre_cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move pre_cancel)
+        pre_cancel.cancel()
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let bin = temp.join("bin")?
+        let started = temp.join("started")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", root)
+            assert try { install(dep, bin, .AllowInstall, .Some(pre_cancel))?; false } catch {
+                Error.Cancelled => true, error => fail error,
+            }
+            assert !std.sys.Fs.exists(started)?
+            scope {
+                let watcher = fork { cancel_manager(root, cancel)? }
+                let failure = try { update(dep, bin, .AllowInstall, .Some(cancel))?; Option.None<Error> } catch {
+                    std.sys.IoError { .. } => .None,
+                    error => .Some(error),
+                }
+                assert std.tasks.Task.join(move watcher)?
+                assert failure is .Some(Error.Cancelled {})
+            }
+            assert std.sys.Fs.exists(temp.join("finished")?)?
+            assert !std.sys.Fs.exists(probe)?
+
+            // A successful manager must pass the same source to the final probe.
+            std.sys.Fs.remove(provider)?
+            write_new(provider, std.bytes.of_str("#!/bin/sh\nexit 0\n"), 0o755)?
+            let final = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move final)
+            let probe_root = temp.join("final")?
+            std.sys.Fs.make_dir_all(probe_root)?
+            let exe = temp.join(dep.name)?
+            std.sys.Fs.remove(exe)?
+            write_new(exe, std.bytes.of_str(fixture_script(python, fixture, "block", probe_root)), 0o755)?
+            scope {
+                let marker = std.path.join(probe_root, "started")
+                let watcher = fork { cancel_at_marker(marker, final)? }
+                let start = std.perf.now_ns()
+                let failure = try { install(dep, bin, .AllowInstall, .Some(final))?; Option.None<Error> } catch {
+                    std.sys.IoError { .. } => .None,
+                    error => .Some(error),
+                }
+                let elapsed = std.perf.now_ns() - start
+                assert std.tasks.Task.join(move watcher)?
+                assert failure is .Some(Error.Cancelled {})
+                assert elapsed < 2500000000
+            }
+            assert_unlocked(python, fixture, probe_root)?
+        }
+    }
+}
+
+@target(os: "macos", os: "linux")
+test "live cancellation closes release requests and preserves atomic activation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("cli-deps-cancel-release")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let python = tool("python3")?
+        let fixture = std.sys.Fs.resolve("tests/cancellation_fixture.py")?
+        let curl_path = tool("curl")?
+        let openssl_path = tool("openssl")?
+        let tools = temp.join("tools")?
+        std.sys.Fs.make_dir_all(tools)?
+        let curl = std.path.join(tools, "curl")
+        std.sys.Fs.symlink(curl_path, curl)?
+        let openssl = std.path.join(tools, "openssl")
+        std.sys.Fs.symlink(openssl_path, openssl)?
+        let command = std.sys.command(python)
+        command.args = [std.sys.Fs.resolve("tests/release_fixture.py")?, root.clone()]
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let readiness = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut readiness, 5000000000)? > 0
+        let port = readiness.to_str()?.trim()
+        let channel = Channel { owner: "fixtures", repository: "tools", base: "http://127.0.0.1:${port}" }
+        let slow_tags = channel.clone()
+        slow_tags.repository = "slow-tags"
+        let release = Release {
+            channel: channel.clone(), tag: "v2.1.0", asset: "raw", entry: "fixture-tool",
+            archive: .Raw, checksum: .Manifest("SHA2-256SUMS"),
+        }
+        let dep = Dependency { name: "fixture-tool", minimum: "2", installer: .Release(release.clone()) }
+        let bin = temp.join("bin")?
+        let releases_dir = std.path.join(bin, ".fixture-tool-releases")
+        let selector = std.path.join(releases_dir, "active")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", tools)
+            let tag_cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move tag_cancel)
+            scope {
+                let marker = temp.join("tag-started")?
+                let watcher = fork { cancel_at_marker(marker, tag_cancel)? }
+                let result = try latest_tag(slow_tags, .Some(tag_cancel))
+                assert std.tasks.Task.join(move watcher)?
+                assert result is .Err(Error.Cancelled {})
+            }
+            assert await_marker(temp.join("tag-closed")?, 1000000000)?
+            let live = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move live)
+            assert latest_tag(channel, .Some(live))? == release.tag
+            let previous = install(dep, bin, .AllowInstall, .Some(live))?
+            let active = std.sys.Fs.read_text(selector)?
+            for phase in ["asset", "download", "digest", "staged", "final"] {
+                let cancel = std.tasks.CancelSource.new()
+                defer std.tasks.CancelSource.close(move cancel)
+                let phase_root = temp.join(phase)?
+                std.sys.Fs.make_dir_all(phase_root)?
+                let updating = dep.clone()
+                let asset = release.clone()
+                let marker = std.path.join(phase_root, "started")
+                if phase == "asset" {
+                    asset.asset = "slow"
+                    marker = temp.join("asset-started")?
+                } else if phase == "download" {
+                    std.sys.Fs.remove(curl)?
+                    let script = "#!/bin/sh\nexec '${python}' '${fixture}' download '${phase_root}' '${curl_path}' \"$$@\"\n"
+                    write_new(curl, std.bytes.of_str(script), 0o755)?
+                } else if phase == "digest" {
+                    std.sys.Fs.remove(openssl)?
+                    write_new(openssl, std.bytes.of_str(fixture_script(python, fixture, "block", phase_root)), 0o755)?
+                } else {
+                    asset.asset = "probe"
+                    let mode = if phase == "final" { "second-probe" } else { "block" }
+                    updating.version_args = [python.clone(), fixture.clone(), move mode, phase_root.clone()]
+                }
+                updating.installer = .Release(move asset)
+                scope {
+                    let watcher = fork { cancel_at_marker(marker, cancel)? }
+                    let start = std.perf.now_ns()
+                    let failure = try { update(updating, bin, .AllowInstall, .Some(cancel))?; Option.None<Error> } catch {
+                        std.sys.IoError { .. } => .None,
+                        error => .Some(error),
+                    }
+                    let elapsed = std.perf.now_ns() - start
+                    assert std.tasks.Task.join(move watcher)?
+                    assert failure is .Some(Error.Cancelled {})
+                    assert elapsed < 2500000000
+                }
+                if phase == "asset" {
+                    assert await_marker(temp.join("asset-closed")?, 1000000000)?
+                } else {
+                    assert_unlocked(python, fixture, phase_root)?
+                }
+                if phase == "download" {
+                    std.sys.Fs.remove(curl)?
+                    std.sys.Fs.symlink(curl_path, curl)?
+                }
+                if phase == "digest" {
+                    std.sys.Fs.remove(openssl)?
+                    std.sys.Fs.symlink(openssl_path, openssl)?
+                }
+                assert std.sys.Fs.read_text(selector)? == active
+                assert std.sys.Fs.list(releases_dir)?.len() == 2
+                assert executable(dep, bin)? == (previous.path ?? "")
+            }
+        }
+    }
+}

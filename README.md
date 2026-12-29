@@ -31,13 +31,17 @@ Pass a `Dependency` with a name, minimum version, optional version arguments, an
 
 The CLI owns prompts and consent. Pass `.AllowInstall` only after the user grants permission. Both explicit actions return `InstallDenied` with `.CheckOnly`. A package installer uses the first supported package manager on PATH and inherits the current account's privileges. It passes the package name as one argument, without a shell or privilege elevation.
 
+`verify`, `verify_all`, `executable`, `ensure`, `install`, `update` and `latest_tag` accept a final optional `Option<view std.tasks.CancelSource>` argument. Its default is `.None`. Pass `.Some(source)` to opt in and handle `cli_deps.Error.Cancelled` as a separate outcome. Cancellation stops active probes and release subprocesses, including their owned process groups or trees, and discards interrupted staging. File and archive operations check for cancellation between bounded steps. Release activation is an atomic commit after verification and the final probe.
+
 Package updates use Homebrew, DNF, WinGet or Chocolatey's `upgrade` command, APT's `install --only-upgrade`, or pacman's `-S --needed` against its existing package database. On Linux the preference is APT, pacman, then DNF. On Windows it is WinGet, then Chocolatey. Provider failures are returned without trying another manager. A successful action returns the version and path selected by the usual verification rules. Use `install` when a package is missing, since some providers upgrade only installed packages.
+
+Cancellation before package-manager admission prevents launch. An admitted package manager runs to its normal result under its existing execution limits. If cancellation arrives during the transaction, the library returns `Cancelled` after the manager returns and skips the final probe. The manager may have changed the system.
 
 For releases, choose a pinned `.Sha256(...)` digest or a `.Manifest("checksums.txt")` asset from the same release. A pinned digest provides independent integrity when obtained through a trusted channel. A release manifest relies on trust in the release publisher. Use an approved release origin. Dependencies on `curl` and `openssl` are resolved through PATH. Production HTTPS uses curl's certificate verification, HTTPS-only redirects and bounded requests. Explicit loopback HTTP supports local fixtures without redirects for asset downloads.
 
 Installers handle raw files, tar.gz and ZIP single executables, and unpacked ZIP trees. Archive paths must be portable relative paths. Directory ZIP installs support contained symbolic links on POSIX. A successful version probe activates one complete generation by atomic selector replacement. Failed installs keep the previous generation active. Existing generations are retained because a caller may still use a returned executable path. Use a managed directory writable only by the current account.
 
-This library exposes explicit executable paths. CLI consumers supply those paths to their subprocesses and choose any child PATH changes they need. Interactive prompts, persistent version caching, automatic asset-prefix fallback, process-group cancellation, and in-place application self-update are outside the library's current API.
+This library exposes explicit executable paths. CLI consumers supply those paths to their subprocesses and choose any child PATH changes they need. Interactive prompts, persistent version caching, automatic asset-prefix fallback, and in-place application self-update are outside the library's current API.
 
 ## Development
 

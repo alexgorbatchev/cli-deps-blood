@@ -2,6 +2,8 @@
 
 import hashlib
 import io
+from pathlib import Path
+import sys
 import tarfile
 import zipfile
 from http.server import BaseHTTPRequestHandler
@@ -9,7 +11,9 @@ from socketserver import TCPServer
 
 PROGRAM = b'#!/bin/sh\nprintf "%s\\n" "fixture-tool version 2.1.0"\n'
 OLD_PROGRAM = PROGRAM.replace(b"2.1.0", b"1.0.0")
+PROBE_PROGRAM = b'#!/bin/sh\nexec "$@"\n'
 RELEASES = "/fixtures/tools/releases"
+MARKERS = Path(sys.argv[1]) if len(sys.argv) > 1 else None
 
 
 def tar_gzip():
@@ -41,6 +45,8 @@ ASSETS = {
     "raw": PROGRAM,
     "conflict.zip": zip_tree(conflict=True),
     "outdated": OLD_PROGRAM,
+    "slow": PROGRAM,
+    "probe": PROBE_PROGRAM,
 }
 MANIFEST = "".join(
     f"{hashlib.sha256(data).hexdigest()}  {name}\n"
@@ -50,6 +56,9 @@ MANIFEST = "".join(
 
 class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
+        if MARKERS and self.path == "/fixtures/slow-tags/releases/latest":
+            self.park("tag")
+            return
         if self.path == RELEASES + "/latest":
             self.send_response(302)
             self.send_header("Location", RELEASES + "/tag/v2.1.0")
@@ -70,7 +79,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
+        if MARKERS and name == "slow":
+            self.wfile.write(data[:1])
+            self.wfile.flush()
+            self.park("asset")
+            return
         self.wfile.write(data)
+
+    def park(self, name):
+        (MARKERS / f"{name}-started").touch()
+        self.connection.settimeout(6)
+        try:
+            if not self.connection.recv(1):
+                (MARKERS / f"{name}-closed").touch()
+        except ConnectionResetError:
+            (MARKERS / f"{name}-closed").touch()
+        except TimeoutError:
+            pass
 
     def log_message(self, *_):
         pass

@@ -92,8 +92,9 @@ pub fn yt_dlp_release(channel: Channel, tag: str, platform: Platform) -> Release
     }
 }
 
-pub fn latest_tag(channel: Channel) -> str
+pub fn latest_tag(channel: Channel, cancel: Option<view std.tasks.CancelSource> = .None) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    check_cancel(cancel)?
     let root = releases(channel)?
     let url = "${root}/latest"
     let command = curl(channel, false)?
@@ -104,7 +105,7 @@ pub fn latest_tag(channel: Channel) -> str
     command.args.push("%{redirect_url}")
     command.args.push("--url")
     command.args.push(move url)
-    let response = run(command, 4096)?
+    let response = run(command, 4096, cancel)?
     let target = std.text.from_utf8_lossy(response.stdout.view_of())
     let prefix = "${root}/tag/"
     if !target.starts_with(prefix) { fail Error.ReleaseFailed }
@@ -157,8 +158,9 @@ priv fn tool(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error }
     move path
 }
 
-priv fn fetch(release: Release, asset: str, file: str, limit: str)
+priv fn fetch(release: Release, asset: str, file: str, limit: str, cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    check_cancel(cancel)?
     require_segment(asset, "asset name")?
     let root = releases(release.channel)?
     let command = curl(release.channel, true)?
@@ -170,7 +172,7 @@ priv fn fetch(release: Release, asset: str, file: str, limit: str)
     command.args.push("%{http_code}")
     command.args.push("--url")
     command.args.push("${root}/download/${release.tag}/${asset}")
-    let response = run(command, 4096)?
+    let response = run(command, 4096, cancel)?
     if std.text.from_utf8_lossy(response.stdout.view_of()) != "200" {
         fail Error.ReleaseFailed
     }
@@ -203,19 +205,22 @@ pub fn manifest_digest(manifest: str, asset: str) -> str fails { Error } {
     move found
 }
 
-priv fn verify_digest(path: str, expected: str)
+priv fn verify_digest(path: str, expected: str, cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    check_cancel(cancel)?
     if !is_digest(expected) { fail Error.ChecksumMismatch }
     let command = std.sys.command(tool("openssl")?)
     command.args = ["dgst", "-sha256", "-r", path.clone()]
     command.timeout_ns = 30000000000u64
-    let output = run(command, 8192)?
+    let output = run(command, 8192, cancel)?
     let actual = std.text.from_utf8_lossy(output.stdout.view_of()).split(" ")[0]
     if actual != std.text.ascii_lower_str(expected) { fail Error.ChecksumMismatch }
 }
 
-priv fn install_release(release: Release, dependency: Dependency, bin_dir: str)
+priv fn install_release(release: Release, dependency: Dependency, bin_dir: str,
+    cancel: Option<view std.tasks.CancelSource>) -> Report
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    check_cancel(cancel)?
     releases(release.channel)?
     require_segment(release.tag, "release tag")?
     require_segment(release.asset, "asset name")?
@@ -227,34 +232,45 @@ priv fn install_release(release: Release, dependency: Dependency, bin_dir: str)
     let stage = std.path.join(root, generation)
     std.sys.Fs.create_dir_mode(stage, 0o700)?
     try {
-        stage_release(release, dependency, stage)?
-        std.sys.Fs.write_atomic(std.path.join(root, "active"), std.bytes.of_str(generation))?
+        let dest = std.path.join(stage, binary_name(dependency.name))
+        stage_release(release, stage, dest, cancel)?
+        let staged = check_candidate(dependency, .Some(dest.clone()), cancel)?
+        require_satisfied(staged)?
+        // Resolve the final report before activating the new generation.
+        let report = verify_candidates(dependency, .Some(move dest), cancel)?
+        require_satisfied(report)?
+        check_cancel(cancel)?
+        let selector = std.sys.AtomicFile.create(std.path.join(root, "active"), 0o644)?
+        try {
+            std.sys.AtomicFile.write_all(selector, std.bytes.of_str(generation))?
+            check_cancel(cancel)?
+        } catch {
+            error => { std.sys.AtomicFile.abort(move selector); fail error },
+        }
+        std.sys.AtomicFile.commit(move selector)?
+        move report
     } catch {
         error => { std.sys.Fs.remove_tree(stage)?; fail error },
     }
 }
 
-priv fn stage_release(release: Release, dependency: Dependency, stage: str)
+priv fn stage_release(release: Release, stage: str, dest: str, cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let download = std.path.join(stage, ".archive")
     let expected = match release.checksum {
         .Sha256(value) => value.clone(),
         .Manifest(asset) => {
             let path = std.path.join(stage, ".sums")
-            fetch(release, asset, path, "2097152")?
+            fetch(release, asset, path, "2097152", cancel)?
             let sums = std.sys.Fs.read_regular_bounded_nofollow(path, 2097152)?
             std.sys.Fs.remove(path)?
             manifest_digest(std.text.from_utf8_lossy(sums.view_of()), release.asset)?
         },
     }
     if !is_digest(expected) { fail Error.ChecksumMismatch }
-    fetch(release, release.asset, download, "134217728")?
-    verify_digest(download, expected)?
+    fetch(release, release.asset, download, "134217728", cancel)?
+    verify_digest(download, expected, cancel)?
     let data = std.sys.Fs.read_regular_bounded_nofollow(download, DOWNLOAD_LIMIT)?
     std.sys.Fs.remove(download)?
-    let target = binary_name(dependency.name)
-    let dest = std.path.join(stage, target)
-    unpack(release, data.view_of(), stage, dest)?
-    let report = check_candidate(dependency, .Some(dest.clone()))?
-    if !report.satisfied() { fail Error.Unsatisfied { name: dependency.name.clone() } }
+    unpack(release, data.view_of(), stage, dest, cancel)?
 }

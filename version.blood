@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+namespace cli_deps
+
+priv struct Version {
+    parts: Vec<u64>,
+    pre: Vec<str>,
+}
+
+priv fn is_snapshot(value: str) -> bool {
+    value == "dev" || value == "main" || value == "master"
+        || (value.starts_with("git-") && value.len() > 4)
+        || (value.starts_with("N-") && value.len() > 2)
+}
+
+pub fn version_banner(name: str, output: str) -> str {
+    let cleaned = output.trim()
+    if cleaned.is_empty() { return "" }
+    let line = cleaned.lines()[0].trim()
+    let tokens = line.replace("\t", " ").split(" ")
+    let first = true
+    for token in tokens {
+        if token.is_empty() { continue }
+        if first && token == name {
+            first = false
+            continue
+        }
+        first = false
+        if token == "version" { continue }
+        if token.starts_with("n") && (name == "ffmpeg" || name == "ffprobe") {
+            return token[1..].clone()
+        }
+        return token.clone()
+    }
+    ""
+}
+
+priv fn parse_version(raw: str) -> Option<Version> {
+    let trimmed = raw.trim()
+    let value = if trimmed.starts_with("v") { trimmed[1..].clone() } else { trimmed.clone() }
+    let build = value.split("+")
+    if build.len() > 2 || (build.len() == 2 && !valid_identifiers(build[1])) { return .None }
+    let core = build[0]
+    let pre: Vec<str> = []
+    let numbers = core.clone()
+    let dash = try { core.find("-")? } catch { std.NotFound => core.len() }
+    if dash < core.len() {
+        let suffix = core[dash + 1..].clone()
+        if !valid_identifiers(suffix) { return .None }
+        for part in suffix.split(".") { pre.push(part.clone()) }
+        numbers = core[..dash].clone()
+    }
+    let parts = Vec.new<u64>()
+    for part in numbers.split(".") {
+        let .Some(number) = numeric(part) else { return .None }
+        parts.push(number)
+    }
+    if parts.is_empty() { return .None }
+    .Some(Version { parts: move parts, pre: move pre })
+}
+
+priv fn valid_identifiers(value: str) -> bool {
+    for part in value.split(".") {
+        if part.is_empty() { return false }
+        for at in 0..part.len() {
+            let c = part.byte(at)
+            if !alnum(c) && c != 45 { return false }
+        }
+    }
+    !value.is_empty()
+}
+
+priv fn numeric(value: str) -> Option<u64> {
+    if value.is_empty() { return .None }
+    for at in 0..value.len() {
+        let c = value.byte(at)
+        if c < 48 || c > 57 { return .None }
+    }
+    try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed => .None, std.Overflow => .None }
+}
+
+pub fn meets_minimum(actual: str, minimum: str) -> bool {
+    let .Some(want) = parse_version(minimum) else { return false }
+    if is_snapshot(actual.trim()) { return true }
+    let .Some(have) = parse_version(actual) else { return false }
+    for at in 0..std.num.max(have.parts.len(), want.parts.len()) {
+        let a = if at < have.parts.len() { have.parts[at] } else { 0 }
+        let b = if at < want.parts.len() { want.parts[at] } else { 0 }
+        if a != b { return a > b }
+    }
+    if have.pre.is_empty() { return true }
+    if want.pre.is_empty() { return false }
+    for at in 0..std.num.min(have.pre.len(), want.pre.len()) {
+        let a = have.pre[at]
+        let b = want.pre[at]
+        if a == b { continue }
+        match (numeric(a), numeric(b)) {
+            (.Some(x), .Some(y)) => if x != y { return x > y },
+            (.Some(_), .None) => return false,
+            (.None, .Some(_)) => return true,
+            (.None, .None) => return std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b)) == .Greater,
+        }
+    }
+    have.pre.len() >= want.pre.len()
+}

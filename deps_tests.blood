@@ -1,0 +1,197 @@
+namespace cli_deps
+
+test "versions require a readable version and compare calendar and prerelease segments" {
+    assert meets_minimum("v1.2", "1.2.0")
+    assert meets_minimum("2024.08.02", "2024.08.01")
+    assert !meets_minimum("2024.08.01", "2024.10.01")
+    assert !meets_minimum("1.2.0-rc.9", "1.2.0-rc.10")
+    assert meets_minimum("1.2.0-rc.10+build", "1.2.0-rc.9")
+    assert !meets_minimum("1.2.0-rc.10", "1.2")
+    assert meets_minimum("1.2.0", "1.2.0-rc.10")
+    assert !meets_minimum("1.2.0-1", "1.2.0-rc")
+    assert !meets_minimum("", "1")
+    assert !meets_minimum("error: not found", "1")
+    assert !meets_minimum("1.bad", "1")
+    assert !meets_minimum("1.2+", "1")
+    assert !meets_minimum("1.2-", "1")
+    assert !meets_minimum("1.2+build+extra", "1")
+    assert !meets_minimum("18446744073709551616", "1")
+    assert !meets_minimum("dev", "nonsense")
+    assert meets_minimum("N-119952-gaaaaa", "99")
+    assert meets_minimum("git-master", "99")
+    assert version_banner("ffmpeg", "  ffmpeg version n7.1.1 Copyright...\n") == "7.1.1"
+    assert version_banner("ffprobe", "ffprobe\tversion\t7.1") == "7.1"
+    assert version_banner("tool", "tool version v2.1.0\nextra") == "v2.1.0"
+    assert version_banner("tool", " \n") == ""
+}
+
+test "platform names and release input validation" {
+    let channel = Channel { owner: "fixtures", repository: "tools" }
+    let platforms = [
+        Platform.MacArm64, Platform.MacAmd64, Platform.LinuxArm64,
+        Platform.LinuxAmd64, Platform.WindowsArm64, Platform.WindowsAmd64,
+    ]
+    let names = [
+        "demo_1.2.0_darwin_arm64.tar.gz", "demo_1.2.0_darwin_amd64.tar.gz", "demo_1.2.0_linux_arm64.tar.gz",
+        "demo_1.2.0_linux_amd64.tar.gz", "demo_1.2.0_windows_arm64.zip", "demo_1.2.0_windows_amd64.zip",
+    ]
+    let yt_names = ["yt-dlp_macos.zip", "yt-dlp_macos.zip", "yt-dlp_linux_aarch64.zip",
+        "yt-dlp_linux.zip", "yt-dlp_win_arm64.zip", "yt-dlp_win.zip"]
+    for at in 0..platforms.len() {
+        let release = standard_release(channel, "v1.2.0", "demo", "demo", platforms[at], .Manifest("checksums.txt"))?
+        assert release.asset == names[at]
+        assert yt_dlp_release(channel, "v1.2.0", platforms[at]).asset == yt_names[at]
+    }
+    let invalid = try standard_release(channel, "../bad", "demo", "demo", .MacArm64, .Manifest("sums"))
+    assert invalid.is_err()
+    let bad_inputs = ["http://example.com", "https://user@example.com", "https://host/path",
+        "http://127.0.0.1:65536", "https://host?query", "file:///tmp"]
+    for input in bad_inputs {
+        let bad = try releases(Channel { owner: "fixtures", repository: "tools", base: input.clone() })
+        assert bad.is_err()
+    }
+}
+
+test "archive paths are relative portable names and link targets stay within the tree" {
+    assert archive_path("./bin/tool", false)? == "bin/tool"
+    assert archive_path("bin/", true)? == "bin"
+    for path in ["../tool", "/tool", "a/../../tool", "bin//tool", "C:/tool", "a\\tool", "a/NUL.txt",
+        "a/name. ", "bin/./tool"] {
+        let invalid = try archive_path(path, false)
+        assert invalid.is_err()
+    }
+    assert safe_link("lib/link", "../target")
+    assert !safe_link("lib/link", "../../target")
+    assert !safe_link("lib/link", "/target")
+}
+
+@target(os: "macos", os: "linux")
+test "version runner passes argv verbatim and distinguishes missing and unreadable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli-deps-argv")?
+        defer { try { std.r#test.TempDir.close(move temp)? } catch { _ => { assert false } } }
+        let name = "cli-deps-synthetic"
+        let dep = Dependency { name: name.clone(), minimum: "2", version_args: ["x; exit 9", "--other flag"] }
+        assert verify(dep, temp.path())?.status is .Missing
+        let path = temp.join(name)?
+        let script = "#!/bin/sh\n[ \"$$1\" = 'x; exit 9' ] && [ \"$$2\" = '--other flag' ] || exit 7\nprintf '2.0\\n'\n"
+        write_new(path, std.bytes.of_str(script), 0o755)?
+        assert verify(dep, temp.path())?.satisfied()
+        assert executable(dep, temp.path())? == path
+        let invalid = Dependency { name: name.clone(), minimum: "2", version_args: ["bad\0arg"] }
+        let rejected = try verify(invalid, temp.path())
+        assert rejected.is_err()
+        let broken = Dependency { name: name.clone(), minimum: "2", version_args: ["wrong"] }
+        assert verify(broken, temp.path())?.status is .Unreadable
+        let newer = Dependency { name: name.clone(), minimum: "3", version_args: dep.version_args.clone() }
+        assert verify(newer, temp.path())?.status is .Outdated
+        let all = [dep.clone(), newer.clone()]
+        let reports = verify_all(all, temp.path())?
+        assert reports.len() == 2
+        let no_installer = try { install(newer, temp.path(), .AllowInstall)?; false } catch { Error.NoInstaller { .. } => true, error => fail error }
+        assert no_installer
+    }
+}
+
+@target(os: "macos", os: "linux")
+test "explicit permission and verified loopback releases preserve the last working executable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli-deps-release")?
+        defer { try { std.r#test.TempDir.close(move temp)? } catch { _ => { assert false } } }
+
+        let command = std.sys.command(tool("python3")?)
+        command.args = [std.sys.Fs.resolve("tests/release_fixture.py")?]
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let readiness = std.bytes.Bytes.new()
+        let count = child.read_stdout_within(mut readiness, 5000000000)?
+        assert count > 0
+        let port = readiness.to_str()?.trim()
+        let base = "http://127.0.0.1:${port}"
+        let channel = Channel { owner: "fixtures", repository: "tools", base: move base }
+        let tag = latest_tag(channel)?
+        assert tag == "v2.1.0"
+        let release = Release {
+            channel: channel.clone(), tag: tag.clone(), asset: "fixture-tool.tar.gz", entry: "fixture-tool",
+            archive: .TarGzip, checksum: .Manifest("SHA2-256SUMS"),
+        }
+        let dep = Dependency { name: "fixture-tool", minimum: "2", installer: .Release(release.clone()) }
+        let bin = temp.join("bin")?
+        assert ensure(dep, bin, .CheckOnly)?.status is .Missing
+        assert !std.sys.Fs.exists(bin)?
+        let denied = try { install(dep, bin, .CheckOnly)?; false } catch { Error.InstallDenied => true, error => fail error }
+        assert denied
+        assert ensure(dep, bin, .AllowInstall)?.satisfied()
+        let installed = executable(dep, bin)?
+        assert installed.contains("install-")
+
+        let bad = release.clone()
+        bad.checksum = .Sha256("0000000000000000000000000000000000000000000000000000000000000000")
+        dep.installer = .Release(move bad)
+        let failed = try { install(dep, bin, .AllowInstall)?; false } catch { Error.ChecksumMismatch => true, error => fail error }
+        assert failed
+        assert executable(dep, bin)? == installed
+
+        let outdated = release.clone()
+        outdated.asset = "outdated"
+        outdated.archive = .Raw
+        dep.installer = .Release(move outdated)
+        let stale = try { install(dep, bin, .AllowInstall)?; false } catch { Error.Unsatisfied { .. } => true, error => fail error }
+        assert stale
+        assert executable(dep, bin)? == installed
+        assert std.sys.Fs.list(std.path.join(bin, ".fixture-tool-releases"))?.len() == 2
+
+        let tree = yt_dlp_release(channel, tag, .MacArm64)
+        let yt = Dependency { name: "fixture-tool", minimum: "2", installer: .Release(tree.clone()) }
+        assert install(yt, bin, .AllowInstall)?.satisfied()
+        let new_path = executable(yt, bin)?
+        assert installed != new_path
+        let parent = std.path.parent(new_path)?
+        assert std.sys.Fs.read_text(std.path.join(parent, "_internal/link"))? == "synthetic"
+
+        let conflict = tree.clone()
+        conflict.asset = "conflict.zip"
+        dep.installer = .Release(move conflict)
+        let refused = try { install(dep, bin, .AllowInstall)?; false } catch {
+            Error.BadArchive => true, error => fail error,
+        }
+        assert refused
+        assert executable(dep, bin)? == new_path
+
+        let raw = release.clone()
+        raw.asset = "raw"
+        raw.archive = .Raw
+        dep.installer = .Release(move raw)
+        assert install(dep, bin, .AllowInstall)?.satisfied()
+        assert executable(dep, bin)? != new_path
+    }
+}
+
+
+@target(os: "macos", os: "linux")
+test "a satisfying PATH copy takes precedence over the managed fallback" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli-deps-path")?
+        defer { try { std.r#test.TempDir.close(move temp)? } catch { _ => { assert false } } }
+        let global = temp.join("global")?
+        let managed = temp.join("managed")?
+        std.sys.Fs.make_dir_all(global)?
+        std.sys.Fs.make_dir_all(managed)?
+        let name = "fixture-dependency"
+        let global_exe = std.path.join(global, name)
+        let managed_exe = std.path.join(managed, name)
+        write_new(global_exe, std.bytes.of_str("#!/bin/sh\nprintf '2.0\\n'\n"), 0o755)?
+        write_new(managed_exe, std.bytes.of_str("#!/bin/sh\nprintf '3.0\\n'\n"), 0o755)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", global)
+            std.sys.Env.Test.set("XDG_DATA_HOME", temp.path())
+            assert managed_bin_dir("fixture")? == temp.join("fixture/bin")?
+            let both = Dependency { name: name.clone(), minimum: "2" }
+            assert executable(both, managed)? == global_exe
+            let upgraded = Dependency { name: name.clone(), minimum: "3" }
+            assert executable(upgraded, managed)? == managed_exe
+        }
+    }
+}

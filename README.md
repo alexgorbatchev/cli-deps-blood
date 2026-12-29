@@ -1,0 +1,43 @@
+# CLI dependency management for Blood
+
+An embeddable library for checking external tools and installing verified release assets into a caller-owned directory. Based on [cli-deps for Rust](https://github.com/alexgorbatchev/deps-rust) and its [Go counterpart](https://github.com/alexgorbatchev/godeps).
+
+## Use from Blood
+
+Add the package from GitHub with a full commit SHA and grant `.Fs`, `.Env`, and `.Process` in its dependency entry. Use Blood 0.0.25.
+
+```blood
+Dep {
+    name: "cli_deps",
+    source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git", rev: "<full commit SHA>" },
+    caps: [.Fs, .Env, .Process],
+}
+```
+
+Pass a `Dependency` with a name, minimum version, optional version arguments, and optional installer. A version check uses `--version` by default. Set `version_args: ["-version"]` for FFmpeg and FFprobe.
+
+| API | Behavior |
+| --- | --- |
+| `managed_bin_dir(app)` | Resolve an app directory using XDG data home, Windows local app data, or the user's home directory. |
+| `verify`, `verify_all` | Read-only checks. Reports carry the selected absolute path, parsed version, minimum and status. A satisfying copy on PATH wins. A satisfying managed copy can fill in for an absent, unreadable or older PATH copy. |
+| `executable` | Return the absolute path of the satisfying executable for use in child commands. |
+| `ensure(dep, dir, .CheckOnly)` | Return the current report without installing. |
+| `ensure(dep, dir, .AllowInstall)` | Install only if the dependency is unsatisfied, then recheck. |
+| `install(dep, dir, .AllowInstall)` | Install or replace a dependency, then recheck. |
+| `latest_tag(channel)` | Resolve the latest release tag from the release-page HEAD redirect. |
+| `standard_release`, `yt_dlp_release` | Build a platform-specific release specification for a resolved tag. |
+| `meets_minimum`, `version_banner` | Compare numeric, calendar and prerelease versions, and parse common tool banners. Recognized development snapshots satisfy numeric minimums. |
+
+The CLI owns prompts and consent. Pass `.AllowInstall` only after the user grants permission. A package installer uses the first supported package manager on PATH and inherits the current account's privileges. It passes the package name as one argument, without a shell or privilege elevation.
+
+For releases, choose a pinned `.Sha256(...)` digest or a `.Manifest("checksums.txt")` asset from the same release. A pinned digest provides independent integrity when obtained through a trusted channel. A release manifest relies on trust in the release publisher. Use an approved release origin. Dependencies on `curl` and `openssl` are resolved through PATH. Production HTTPS uses curl's certificate verification, HTTPS-only redirects and bounded requests. Explicit loopback HTTP supports local fixtures without redirects for asset downloads.
+
+Installers handle raw files, tar.gz and ZIP single executables, and unpacked ZIP trees. Archive paths must be portable relative paths. Directory ZIP installs support contained symbolic links on POSIX. A successful version probe activates one complete generation by atomic selector replacement. Failed installs keep the previous generation active. Existing generations are retained because a caller may still use a returned executable path. Use a managed directory writable only by the current account.
+
+This library exposes explicit executable paths. CLI consumers supply those paths to their subprocesses and choose any child PATH changes they need. Interactive prompts, persistent version caching, automatic asset-prefix fallback, process-group cancellation, and in-place application self-update are outside the library's current API.
+
+## Development
+
+Run `just setup` and `just check` with Blood 0.0.25. Tests use synthetic archives and a loopback HTTP fixture. The POSIX integration tests require Python 3, curl, and OpenSSL. Platform mapping is tested as data, and filesystem/process integration runs on the host.
+
+MIT. See [LICENSE](LICENSE).

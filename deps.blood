@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT
+namespace cli_deps
+
+@derive(Show)
+pub enum Error {
+    InvalidInput { field: str }
+    UnsupportedPlatform
+    InstallDenied
+    NoInstaller { name: str }
+    Missing { name: str }
+    Unsatisfied { name: str }
+    CommandFailed { program: str }
+    ReleaseFailed
+    ChecksumMismatch
+    BadArchive
+}
+
+pub struct Dependency {
+    pub name: str,
+    pub minimum: str,
+    pub version_args: Vec<str> = ["--version"],
+    pub installer: Installer = .None,
+}
+
+pub enum Installer {
+    None
+    Release(Release)
+    Package { name: str }
+}
+
+@derive(Copy, Eq)
+pub enum InstallPermission {
+    CheckOnly
+    AllowInstall
+}
+
+@derive(Copy, Show)
+pub enum Status {
+    Missing
+    Unreadable
+    Outdated
+    Ready
+}
+
+@derive(Show)
+pub struct Report {
+    pub name: str,
+    pub minimum: str,
+    pub path: Option<str>,
+    pub version: Option<str>,
+    pub status: Status,
+}
+
+pub fn Report.satisfied(report: Report) -> bool {
+    report.status is .Ready
+}
+
+pub fn managed_bin_dir(app: str) -> str
+    needs { std.sys.Env } fails { Error } {
+    require_segment(app, "application")?
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if absolute(xdg) { return std.path.join(std.path.join(xdg, app), "bin") }
+    if std.os.windows() {
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if absolute(local) { return std.path.join(std.path.join(local, app), "bin") }
+    }
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if !absolute(home) { fail Error.InvalidInput { field: "home directory" } }
+    std.path.join(std.path.join(std.path.join(home, ".local/share"), app), "bin")
+}
+
+pub fn verify(dependency: Dependency, bin_dir: str) -> Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    require_segment(dependency.name, "dependency name")?
+    require_directory(bin_dir)?
+    if parse_version(dependency.minimum).is_none() {
+        fail Error.InvalidInput { field: "minimum version" }
+    }
+    for arg in dependency.version_args { require_arg(arg)? }
+    let global = std.sys.which(dependency.name, .BinaryOnly)
+    let managed = managed_executable(dependency.name, bin_dir)
+    let initial = check_candidate(dependency, global)?
+    if initial.satisfied() { return move initial }
+    if managed is .Some(path) {
+        if (initial.path ?? "") == path { return move initial }
+        let fallback = check_candidate(dependency, .Some(path.clone()))?
+        if fallback.satisfied() || initial.status is .Missing { return move fallback }
+    }
+    move initial
+}
+
+pub fn verify_all(dependencies: [Dependency], bin_dir: str) -> Vec<Report>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let reports = Vec.new<Report>()
+    for dependency in dependencies { reports.push(verify(dependency, bin_dir)?) }
+    move reports
+}
+
+pub fn executable(dependency: Dependency, bin_dir: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let report = verify(dependency, bin_dir)?
+    if report.satisfied() && report.path is .Some(path) { return path.clone() }
+    fail Error.Unsatisfied { name: dependency.name.clone() }
+}
+
+/// Check and optionally repair one dependency. Recheck after an authorized installation.
+pub fn ensure(dependency: Dependency, bin_dir: str, permission: InstallPermission) -> Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let report = verify(dependency, bin_dir)?
+    if report.satisfied() || permission == .CheckOnly { return move report }
+    install(dependency, bin_dir, permission)?
+}
+
+pub fn install(dependency: Dependency, bin_dir: str, permission: InstallPermission) -> Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if permission != .AllowInstall { fail Error.InstallDenied }
+    require_segment(dependency.name, "dependency name")?
+    require_directory(bin_dir)?
+    if parse_version(dependency.minimum).is_none() {
+        fail Error.InvalidInput { field: "minimum version" }
+    }
+    for arg in dependency.version_args { require_arg(arg)? }
+    match dependency.installer {
+        .None => fail Error.NoInstaller { name: dependency.name.clone() },
+        .Release(release) => {
+            install_release(release, dependency, bin_dir)?
+        },
+        .Package { name } => install_package(name)?,
+    }
+    let report = verify(dependency, bin_dir)?
+    if !report.satisfied() { fail Error.Unsatisfied { name: dependency.name.clone() } }
+    move report
+}
+
+priv fn check_candidate(dependency: Dependency, candidate: Option<str>) -> Report
+    needs { std.sys.Process } fails { Error } {
+    let report = Report {
+        name: dependency.name.clone(), minimum: dependency.minimum.clone(),
+        path: candidate.clone(), version: .None, status: .Missing,
+    }
+    let .Some(path) = candidate else { return move report }
+    let command = std.sys.command(path)
+    command.args = dependency.version_args.clone()
+    command.timeout_ns = 10000000000u64
+    let result = try { run(command, 65536)? } catch {
+        Error.CommandFailed { .. } => {
+            report.status = .Unreadable
+            return move report
+        },
+        error => fail error,
+    }
+    let banner = if result.stdout.is_empty() { result.stderr.view_of() } else { result.stdout.view_of() }
+    let raw = version_banner(dependency.name, std.text.from_utf8_lossy(banner))
+    if is_snapshot(raw) || parse_version(raw).is_some() {
+        report.status = if meets_minimum(raw, dependency.minimum) { .Ready } else { .Outdated }
+        report.version = .Some(move raw)
+    } else {
+        report.status = .Unreadable
+    }
+    move report
+}
+
+priv fn binary_name(name: str) -> str {
+    if std.os.windows() && !name.ends_with(".exe") { "${name}.exe" } else { name.clone() }
+}
+
+priv fn managed_executable(name: str, bin_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let leaf = binary_name(name)
+    let root = std.path.join(bin_dir, ".${name}-releases")
+    let active_path = std.path.join(root, "active")
+    let selector = try { std.sys.Fs.read_regular_bounded_nofollow(active_path, 256)? } catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+    let active = std.text.from_utf8_lossy(selector.view_of())
+    if active.starts_with("install-") && safe_segment(active) {
+        let entry = std.path.join(std.path.join(root, active), leaf)
+        if is_executable(entry) { return .Some(move entry) }
+    }
+    let path = std.path.join(bin_dir, leaf)
+    if is_executable(path) { .Some(move path) } else { .None }
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let info = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    info.kind == .File && (std.os.windows() || (info.mode & 0o111u16) != 0)
+}
+
+priv fn install_package(name: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    require_segment(name, "package name")?
+    let commands: Vec<(str, Vec<str>)> = if std.os.macos() {
+        [("brew", ["install"])]
+    } else if std.os.linux() {
+        [("apt-get", ["install", "-y"]), ("pacman", ["-S", "--noconfirm"]), ("dnf", ["install", "-y"])]
+    } else if std.os.windows() {
+        [("winget", ["install", "--exact", "--id"]), ("choco", ["install", "-y"])]
+    } else { [] }
+    for entry in commands {
+        let (program, args) = entry
+        if std.sys.which(program, .BinaryOnly) is .Some(path) {
+            let command = std.sys.command(path)
+            command.args = args.clone()
+            command.args.push(name.clone())
+            command.timeout_ns = 300000000000u64
+            run(command, 1048576)?
+            return
+        }
+    }
+    fail Error.UnsupportedPlatform
+}
+
+priv fn run(command: std.sys.Command, limit: u64) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { Error } {
+    let result = try { std.sys.run_bytes(command, limit)? } catch {
+        _ => fail Error.CommandFailed { program: command.program.clone() },
+    }
+    if !result.truncated && !result.timed_out && result.status is .Code { code: 0 } {
+        return move result
+    }
+    fail Error.CommandFailed { program: command.program.clone() }
+}
+
+priv fn absolute(path: str) -> bool {
+    !path.is_empty() && std.path.OsPath.from_str(path).is_absolute() && !path.contains("\0")
+}
+
+priv fn require_directory(path: str) fails { Error } {
+    if !absolute(path) { fail Error.InvalidInput { field: "managed directory" } }
+}
+
+priv fn require_arg(arg: str) fails { Error } {
+    if arg.contains("\0") { fail Error.InvalidInput { field: "process argument" } }
+}
+
+priv fn safe_segment(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || !alnum(value.byte(0)) || value.ends_with(".") {
+        return false
+    }
+    for at in 0..value.len() {
+        let c = value.byte(at)
+        if !alnum(c) && c != 45 && c != 46 && c != 95 { return false }
+    }
+    !reserved_name(value)
+}
+
+priv fn reserved_name(value: str) -> bool {
+    let base = std.text.ascii_upper_str(value.split(".")[0])
+    base == "CON" || base == "PRN" || base == "AUX" || base == "NUL"
+        || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT"))
+            && base.byte(3) >= 49 && base.byte(3) <= 57)
+}
+
+priv fn alnum(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+priv fn require_segment(value: str, field: str) fails { Error } {
+    if !safe_segment(value) { fail Error.InvalidInput { field: field.clone() } }
+}

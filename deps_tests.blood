@@ -53,23 +53,14 @@ test "platform names and release input validation" {
 }
 
 test "package manager commands keep host precedence and target one package" {
-    assert package_commands("macos", .Install) == [("brew", ["install"])]
-    assert package_commands("macos", .Update) == [("brew", ["upgrade"])]
-    assert package_commands("linux", .Install) == [
+    assert package_commands("macos") == [("brew", ["install"])]
+    assert package_commands("linux") == [
         ("apt-get", ["install", "-y"]), ("pacman", ["-S", "--noconfirm"]), ("dnf", ["install", "-y"]),
     ]
-    assert package_commands("linux", .Update) == [
-        ("apt-get", ["install", "--only-upgrade", "-y"]),
-        ("pacman", ["-S", "--needed", "--noconfirm"]),
-        ("dnf", ["upgrade", "-y"]),
-    ]
-    assert package_commands("windows", .Install) == [
+    assert package_commands("windows") == [
         ("winget", ["install", "--exact", "--id"]), ("choco", ["install", "-y"]),
     ]
-    assert package_commands("windows", .Update) == [
-        ("winget", ["upgrade", "--exact", "--id"]), ("choco", ["upgrade", "-y"]),
-    ]
-    assert package_commands("other", .Update).is_empty()
+    assert package_commands("other").is_empty()
 }
 
 @target(os: "macos", os: "linux")
@@ -85,7 +76,7 @@ test "package install and update require permission and recheck the selected exe
         let log = "${provider}.args"
         let exe = std.path.join(providers, "fixture-tool")
         let version = "${exe}.version"
-        let script = "#!/bin/sh\nprintf '%s\\n' \"$$@\" > \"$$0.args\"\n[ ! -f \"$$0.fail\" ] || exit 7\ncase \"$$1 $$2\" in\n  upgrade\\ *|install\\ --only-upgrade) printf '3.0\\n' ;;\n  install\\ *) printf '2.0\\n' ;;\n  *) exit 8 ;;\nesac > '${version}'\n"
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$$@\" > \"$$0.args\"\n[ ! -f \"$$0.fail\" ] || exit 7\ncase \"$$1 $$2\" in\n  install\\ *) if [ -f \"$$0.ran\" ]; then printf '3.0\\n'; else : > \"$$0.ran\"; printf '2.0\\n'; fi ;;\n  *) exit 8 ;;\nesac > '${version}'\n"
         write_new(provider, std.bytes.of_str(script), 0o755)?
         let tool = "#!/bin/sh\n[ \"$$1\" = '-version' ] || exit 9\nread v < \"$$0.version\" || exit 10\nprintf 'fixture-tool version %s\\n' \"$$v\"\n"
         write_new(exe, std.bytes.of_str(tool), 0o755)?
@@ -120,9 +111,7 @@ test "package install and update require permission and recheck the selected exe
             let updated = update(dep, bin, .AllowInstall)?
             assert updated.path == .Some(exe.clone())
             assert updated.version == .Some("3.0")
-            let expected_update = if std.os.macos() { "upgrade\nfixture.pkg\n" }
-                else { "install\n--only-upgrade\n-y\nfixture.pkg\n" }
-            assert std.sys.Fs.read_text(log)? == expected_update
+            assert std.sys.Fs.read_text(log)? == expected_install
 
             let strict = dep.clone()
             strict.minimum = "4"

@@ -156,7 +156,7 @@ priv fn apply_installer(dependency: Dependency, bin_dir: str, permission: Instal
         .None => fail Error.NoInstaller { name: dependency.name.clone() },
         .Release(release) => install_release(release, dependency, bin_dir, cancel)?,
         .Package { name } => {
-            run_package_manager(name, action, cancel)?
+            run_package_manager(name, cancel)?
             let report = verify(dependency, bin_dir, cancel)?
             require_satisfied(report)?
             move report
@@ -224,36 +224,27 @@ priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
     info.kind == .File && (std.os.windows() || (info.mode & 0o111u16) != 0)
 }
 
-priv fn package_commands(os: str, action: PackageAction) -> Vec<(str, Vec<str>)> {
-    match (os, action) {
-        ("macos", .Install) => [("brew", ["install"])],
-        ("macos", .Update) => [("brew", ["upgrade"])],
-        ("linux", .Install) => [
+/// Updating a package runs the same command as installing it, as the released
+/// Rust library does.
+priv fn package_commands(os: str) -> Vec<(str, Vec<str>)> {
+    match os {
+        "macos" => [("brew", ["install"])],
+        "linux" => [
             ("apt-get", ["install", "-y"]), ("pacman", ["-S", "--noconfirm"]), ("dnf", ["install", "-y"]),
         ],
-        ("linux", .Update) => [
-            ("apt-get", ["install", "--only-upgrade", "-y"]),
-            ("pacman", ["-S", "--needed", "--noconfirm"]),
-            ("dnf", ["upgrade", "-y"]),
-        ],
-        ("windows", .Install) => [
-            ("winget", ["install", "--exact", "--id"]), ("choco", ["install", "-y"]),
-        ],
-        ("windows", .Update) => [
-            ("winget", ["upgrade", "--exact", "--id"]), ("choco", ["upgrade", "-y"]),
-        ],
+        "windows" => [("winget", ["install", "--exact", "--id"]), ("choco", ["install", "-y"])],
         _ => [],
     }
 }
 
-priv fn run_package_manager(name: str, action: PackageAction, cancel: Option<view std.tasks.CancelSource>)
+priv fn run_package_manager(name: str, cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     require_segment(name, "package name")?
     let os = if std.os.macos() { "macos" }
         else if std.os.linux() { "linux" }
         else if std.os.windows() { "windows" }
         else { "" }
-    let commands = package_commands(os, action)
+    let commands = package_commands(os)
     for entry in commands {
         let (program, args) = entry
         if std.sys.which(program, .BinaryOnly) is .Some(path) {

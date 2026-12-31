@@ -31,7 +31,8 @@ pub enum AssetFailure {
 pub enum SelfError {
     InvalidBase
     InvalidName
-    Discovery
+    /// The release page answered without naming a release. `status` is its first response.
+    Discovery { status: u64 }
     Connect { url: str }
     /// Both published asset names failed. `name` is the executable looked for.
     Asset { first_url: str, first: AssetFailure, last_url: str, last: AssetFailure, name: str, tag: str }
@@ -166,6 +167,7 @@ priv fn self_latest(channel: SelfChannel, root: str, cancel: Option<view std.tas
     let url = "$root/latest"
     let sink = if std.os.windows() { "NUL" } else { "/dev/null" }
     let reached = false
+    let status = 0u64
     for head in [true, false] {
         let extra: Vec<str> = ["--max-time", "15", "--output", sink.clone(), "--write-out", "%{http_code} %{redirect_url}"]
         if head { extra.push("--head") }
@@ -173,6 +175,7 @@ priv fn self_latest(channel: SelfChannel, root: str, cancel: Option<view std.tas
         if !response.exit_ok { continue }
         reached = true
         let parts = response.output.split(" ")
+        if status == 0 { status = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow => 0u64 } }
         if parts.len() == 2 && (parts[0] == "301" || parts[0] == "302" || parts[0] == "303") {
             let segments = parts[1].split("?")[0].split("/")
             let tag = segments[segments.len() - 1].clone()
@@ -180,7 +183,7 @@ priv fn self_latest(channel: SelfChannel, root: str, cancel: Option<view std.tas
         }
     }
     if !reached { fail SelfError.Connect { url: url.clone() } }
-    fail SelfError.Discovery
+    fail SelfError.Discovery { status }
 }
 
 priv fn asset_platform() -> (str, str, str) needs { std.sys.Env } fails { SelfError } {
@@ -243,7 +246,7 @@ pub fn self_error_message(error: SelfError, channel: SelfChannel) -> str {
     match error {
         .InvalidBase => "release base URL requires HTTPS (or loopback HTTP) without credentials, query, or fragment",
         .InvalidName => "invalid release owner or repository",
-        .Discovery => "could not resolve latest release for ${channel.owner}/${channel.repository}",
+        .Discovery { .. } => "could not resolve latest release for ${channel.owner}/${channel.repository}",
         .Connect { url } => "error sending request for url ($url)",
         .Asset { last_url, last, name, .. } => match last {
             .Transport => "error sending request for url ($last_url)",

@@ -130,10 +130,10 @@ priv fn terminate_group(mut child: std.sys.IoChild) needs { std.sys.Process } {
     let deadline = std.perf.now_ns().saturating_add(TERMINATION_GRACE_NS)
     let scratch = std.bytes.Bytes.new()
     while std.perf.now_ns() < deadline {
-        let _ = try child.read_stdout_within(mut scratch, CANCEL_POLL_NS)
-        let _ = try child.read_stderr_within(mut scratch, 0)
+        let _ = child.read_stdout_within(mut scratch, CANCEL_POLL_NS) catch { std.sys.IoError { .. } => 0u64 }
+        let _ = child.read_stderr_within(mut scratch, 0) catch { std.sys.IoError { .. } => 0u64 }
         scratch.clear()
-        let _ = try child.try_wait()
+        let _ = child.try_wait() catch { std.sys.IoError { .. } => .None }
         if !signal_group("0", pid) { return }
     }
 }

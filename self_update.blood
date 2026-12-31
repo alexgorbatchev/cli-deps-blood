@@ -80,9 +80,10 @@ pub fn self_update(channel: SelfChannel, current: str, executable: str,
             }
         },
     }
-    defer remove_stage(stage)
+    defer { let _ = remove_stage(stage) }
     let staged = std.path.join(stage, name)
-    install_asset(channel, root, tag, name, stage, staged, cancel)?
+    let plan = AssetPlan { root, tag, name, stage: stage.clone(), dest: staged.clone() }
+    install_asset(channel, plan, cancel)?
     self_cancel(cancel)?
     try { let _ = SelfSys.replace(std.bytes.of_str(staged).view_of(), std.bytes.of_str(executable).view_of())? } catch {
         std.os.Errno { .. } => fail SelfError.Filesystem { path: executable.clone(), detail: "cannot replace the executable" },
@@ -90,9 +91,9 @@ pub fn self_update(channel: SelfChannel, current: str, executable: str,
     .Installed { version: version.clone() }
 }
 
-priv fn remove_stage(path: str) needs { std.sys.Fs } {
+priv fn remove_stage(path: str) -> bool needs { std.sys.Fs } {
     // A leftover staging directory is preferable to masking the update's own outcome.
-    let _ = try std.sys.Fs.remove_tree(path)
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn strip_v(value: str) -> str {
@@ -206,30 +207,53 @@ priv fn asset_platform() -> (str, str, str) needs { std.sys.Env } fails { SelfEr
     }
 }
 
-priv fn install_asset(channel: SelfChannel, root: str, tag: str, name: str, stage: str, dest: str,
+priv struct AssetPlan {
+    root: str,
+    tag: str,
+    name: str,
+    stage: str,
+    dest: str,
+}
+
+priv struct AssetFetch {
+    root: str,
+    url: str,
+    name: str,
+    stage: str,
+    dest: str,
+    extension: str,
+}
+
+priv fn install_asset(channel: SelfChannel, plan: AssetPlan,
     cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SelfError } {
     let (os, arch, extension) = asset_platform()?
-    let bare = if name.ends_with(".exe") { name[..name.len() - 4].clone() } else { name.clone() }
-    let suffix = "_${strip_v(tag)}_${os}_${arch}.$extension"
-    let first_url = "$root/download/$tag/${channel.repository}$suffix"
-    let last_url = "$root/download/$tag/$bare$suffix"
-    let first = try_asset(root, first_url, name, stage, dest, extension, cancel)?
+    let bare = if plan.name.ends_with(".exe") { plan.name[..plan.name.len() - 4].clone() } else { plan.name.clone() }
+    let suffix = "_${strip_v(plan.tag)}_${os}_${arch}.$extension"
+    let first_url = "${plan.root}/download/${plan.tag}/${channel.repository}$suffix"
+    let last_url = "${plan.root}/download/${plan.tag}/$bare$suffix"
+    let first = try_asset(AssetFetch {
+        root: plan.root.clone(), url: first_url.clone(), name: plan.name.clone(),
+        stage: plan.stage.clone(), dest: plan.dest.clone(), extension: extension.clone(),
+    }, cancel)?
     let .Some(first) = first else { return }
-    let last = try_asset(root, last_url, name, stage, dest, extension, cancel)?
+    let last = try_asset(AssetFetch {
+        root: plan.root.clone(), url: last_url.clone(), name: plan.name.clone(),
+        stage: plan.stage.clone(), dest: plan.dest.clone(), extension,
+    }, cancel)?
     let .Some(last) = last else { return }
-    fail SelfError.Asset { first_url: move first_url, first, last_url: move last_url, last, name: name.clone(), tag: tag.clone() }
+    fail SelfError.Asset { first_url: move first_url, first, last_url: move last_url, last, name: plan.name.clone(), tag: plan.tag.clone() }
 }
 
 priv fn gzip_magic(data: [u8]) -> bool { data.len() >= 2 && data[0] == 31 && data[1] == 139 }
 
-/// `.None` once `dest` holds the new executable.
-priv fn try_asset(root: str, url: str, name: str, stage: str, dest: str, extension: str,
+/// `.None` once `fetch.dest` holds the new executable.
+priv fn try_asset(fetch: AssetFetch,
     cancel: Option<view std.tasks.CancelSource>) -> Option<AssetFailure>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SelfError } {
-    let download = std.path.join(stage, ".archive")
-    let response = self_curl(root, ["--location", "--max-time", "300", "--max-filesize", "134217728",
-        "--output", download.clone(), "--write-out", "%{http_code}"], url, cancel)?
+    let download = std.path.join(fetch.stage, ".archive")
+    let response = self_curl(fetch.root, ["--location", "--max-time", "300", "--max-filesize", "134217728",
+        "--output", download.clone(), "--write-out", "%{http_code}"], fetch.url, cancel)?
     if !response.exit_ok { return .Some(.Transport) }
     let code = try { std.num.parse_u64(response.output)? } catch { std.Malformed { .. } | std.Overflow => 0u64 }
     if code != 200 { return .Some(.Status { code }) }
@@ -237,13 +261,13 @@ priv fn try_asset(root: str, url: str, name: str, stage: str, dest: str, extensi
         std.sys.IoError { .. } => return .Some(.Archive),
     }
     let release = Release {
-        channel: Channel { owner: "release", repository: "release" }, tag: "v0", asset: name.clone(),
-        entry: name.clone(), archive: if extension == "zip" { .Zip } else { .TarGzip }, checksum: .Sha256(""),
+        channel: Channel { owner: "release", repository: "release" }, tag: "v0", asset: fetch.name.clone(),
+        entry: fetch.name.clone(), archive: if fetch.extension == "zip" { .Zip } else { .TarGzip }, checksum: .Sha256(""),
     }
-    try { unpack(release, data.view_of(), stage, dest, cancel)? } catch {
+    try { unpack(release, data.view_of(), fetch.stage, fetch.dest, cancel)? } catch {
         Error.Cancelled => fail SelfError.Cancelled,
         // A download that is not gzip at all is damaged rather than lacking the program.
-        Error.BadArchive => return .Some(if extension == "tar.gz" && !gzip_magic(data.view_of()) { .Archive } else { .Missing }),
+        Error.BadArchive => return .Some(if fetch.extension == "tar.gz" && !gzip_magic(data.view_of()) { .Archive } else { .Missing }),
         std.sys.IoError { kind, path } => fail SelfError.Filesystem { path: path.clone(), detail: kind.message() },
         Error.InvalidInput { .. } | Error.UnsupportedPlatform | Error.InstallDenied | Error.NoInstaller { .. } | Error.Missing { .. }
             | Error.Unsatisfied { .. } | Error.CommandFailed { .. } | Error.ReleaseFailed | Error.ChecksumMismatch => return .Some(.Archive),

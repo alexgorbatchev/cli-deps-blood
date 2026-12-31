@@ -4,7 +4,7 @@ An embeddable library for checking external tools and installing verified releas
 
 ## Use from Blood
 
-Add the package from GitHub with a full commit SHA and grant `.Fs`, `.Env`, and `.Process` in its dependency entry. Use Blood 0.0.26.
+Add the package from GitHub with a full commit SHA and grant `.Fs`, `.Env`, and `.Process` in its dependency entry. Use Blood 0.0.28.
 
 ```blood
 Dep {
@@ -51,6 +51,6 @@ This library exposes explicit executable paths. CLI consumers supply those paths
 
 ## Development
 
-Run `just setup` and `just check` with Blood 0.0.26. Tests use synthetic archives, a loopback HTTP fixture and fixture package managers on an isolated PATH. The POSIX integration tests require Python 3, curl, and OpenSSL. Platform mapping is tested as data, and filesystem/process integration runs on the host.
+Run `just setup` and `just check` with Blood 0.0.28. Tests use synthetic archives, a loopback HTTP fixture and fixture package managers on an isolated PATH. The POSIX integration tests require Python 3, curl, and OpenSSL. Platform mapping is tested as data, and filesystem/process integration runs on the host.
 
 MIT. See [LICENSE](LICENSE).

@@ -37,6 +37,8 @@ pub enum SelfError {
     /// Both published asset names failed. `name` is the executable looked for.
     Asset { first_url: str, first: AssetFailure, last_url: str, last: AssetFailure, name: str, tag: str }
     Filesystem { path: str, detail: str }
+    /// Nothing could be staged beside the executable, so `url` was never downloaded.
+    Staging { path: str, detail: str, url: str, tag: str }
     Unsupported
     Cancelled
 }
@@ -70,7 +72,13 @@ pub fn self_update(channel: SelfChannel, current: str, executable: str,
     let (pid, nonce) = std.sys.Fs.temp_seed("self-update")
     let stage = std.path.join(parent, ".self-update-${std.text.show(pid)}-${std.text.show(nonce)}")
     try { std.sys.Fs.create_dir_mode(stage, 0o700)? } catch {
-        std.sys.IoError { kind, .. } => fail SelfError.Filesystem { path: stage.clone(), detail: kind.message() },
+        std.sys.IoError { kind, .. } => {
+            let (os, arch, extension) = asset_platform()?
+            fail SelfError.Staging {
+                path: stage.clone(), detail: kind.message(), tag: tag.clone(),
+                url: "$root/download/$tag/${channel.repository}_${strip_v(tag)}_${os}_${arch}.$extension",
+            }
+        },
     }
     defer remove_stage(stage)
     let staged = std.path.join(stage, name)
@@ -213,6 +221,8 @@ priv fn install_asset(channel: SelfChannel, root: str, tag: str, name: str, stag
     fail SelfError.Asset { first_url: move first_url, first, last_url: move last_url, last, name: name.clone(), tag: tag.clone() }
 }
 
+priv fn gzip_magic(data: [u8]) -> bool { data.len() >= 2 && data[0] == 31 && data[1] == 139 }
+
 /// `.None` once `dest` holds the new executable.
 priv fn try_asset(root: str, url: str, name: str, stage: str, dest: str, extension: str,
     cancel: Option<view std.tasks.CancelSource>) -> Option<AssetFailure>
@@ -232,7 +242,8 @@ priv fn try_asset(root: str, url: str, name: str, stage: str, dest: str, extensi
     }
     try { unpack(release, data.view_of(), stage, dest, cancel)? } catch {
         Error.Cancelled => fail SelfError.Cancelled,
-        Error.BadArchive => return .Some(.Missing),
+        // A download that is not gzip at all is damaged rather than lacking the program.
+        Error.BadArchive => return .Some(if extension == "tar.gz" && !gzip_magic(data.view_of()) { .Archive } else { .Missing }),
         std.sys.IoError { kind, path } => fail SelfError.Filesystem { path: path.clone(), detail: kind.message() },
         Error.InvalidInput { .. } | Error.UnsupportedPlatform | Error.InstallDenied | Error.NoInstaller { .. } | Error.Missing { .. }
             | Error.Unsatisfied { .. } | Error.CommandFailed { .. } | Error.ReleaseFailed | Error.ChecksumMismatch => return .Some(.Archive),
@@ -254,7 +265,7 @@ pub fn self_error_message(error: SelfError, channel: SelfChannel) -> str {
             .Missing => "binary \"$name\" not found in tar archive",
             .Archive => "invalid gzip header",
         },
-        .Filesystem { path, detail } => "$path: $detail",
+        .Filesystem { path, detail } | .Staging { path, detail, .. } => "$path: $detail",
         .Unsupported => "self-update is not supported on this platform",
         .Cancelled => "cancelled",
     }

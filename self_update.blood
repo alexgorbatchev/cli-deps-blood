@@ -230,3 +230,34 @@ priv fn try_asset(root: str, url: str, name: str, stage: str, dest: str, extensi
     }
     .None
 }
+
+/// The wording the released Rust command-line tools print for a failed self-update.
+/// `channel` names the repository a failed tag lookup was about.
+pub fn self_error_message(error: SelfError, channel: SelfChannel) -> str {
+    match error {
+        .InvalidBase => "release base URL requires HTTPS (or loopback HTTP) without credentials, query, or fragment",
+        .InvalidName => "invalid release owner or repository",
+        .Discovery => "could not resolve latest release for ${channel.owner}/${channel.repository}",
+        .Connect { url } => "error sending request for url ($url)",
+        .Asset { last_url, last, name, .. } => match last {
+            .Transport => "error sending request for url ($last_url)",
+            .Status { code } => status_message(code, last_url),
+            .Missing => "binary \"$name\" not found in tar archive",
+            .Archive => "invalid gzip header",
+        },
+        .Filesystem { path, detail } => "$path: $detail",
+        .Unsupported => "self-update is not supported on this platform",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn status_message(code: u64, url: str) -> str {
+    let class = if code >= 500 { "server" } else { "client" }
+    let reason = match code {
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        408 => "Request Timeout", 410 => "Gone", 429 => "Too Many Requests", 500 => "Internal Server Error",
+        501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout",
+        _ => "<unknown status code>",
+    }
+    "HTTP status $class error ($code $reason) for url ($url)"
+}

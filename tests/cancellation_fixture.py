@@ -41,6 +41,11 @@ elif mode == "unlocked":
     with (root / "lock").open() as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 elif mode == "manager":
+    def terminate(*_):
+        (root / "terminated").touch()
+        sys.exit(1)
+
+    signal.signal(signal.SIGTERM, terminate)
     (root / "started").touch()
     deadline = time.monotonic() + 5
     while not (root / "continue").exists() and time.monotonic() < deadline:

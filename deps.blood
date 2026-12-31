@@ -259,11 +259,8 @@ priv fn run_package_manager(name: str, action: PackageAction, cancel: Option<vie
             command.args = args.clone()
             command.args.push(name.clone())
             command.timeout_ns = 300000000000u64
-            // Once admitted, let the system transaction finish before observing cancellation.
             check_cancel(cancel)?
-            let result = try run(command, 1048576, .None)
-            check_cancel(cancel)?
-            result?
+            let _ = run(command, 1048576, cancel, true)?
             return
         }
     }

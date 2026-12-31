@@ -35,13 +35,19 @@ The CLI owns prompts and consent. Pass `.AllowInstall` only after the user grant
 
 Package updates use Homebrew, DNF, WinGet or Chocolatey's `upgrade` command, APT's `install --only-upgrade`, or pacman's `-S --needed` against its existing package database. On Linux the preference is APT, pacman, then DNF. On Windows it is WinGet, then Chocolatey. Provider failures are returned without trying another manager. A successful action returns the version and path selected by the usual verification rules. Use `install` when a package is missing, since some providers upgrade only installed packages.
 
-Cancellation before package-manager admission prevents launch. An admitted package manager runs to its normal result under its existing execution limits. If cancellation arrives during the transaction, the library returns `Cancelled` after the manager returns and skips the final probe. The manager may have changed the system.
+Cancellation before package-manager admission prevents launch. Cancellation during the transaction sends SIGTERM to the manager's process group, waits up to five seconds, then kills what remains. The library returns `Cancelled` and skips the final probe. The manager may have changed the system.
 
 For releases, choose a pinned `.Sha256(...)` digest or a `.Manifest("checksums.txt")` asset from the same release. A pinned digest provides independent integrity when obtained through a trusted channel. A release manifest relies on trust in the release publisher. Use an approved release origin. Dependencies on `curl` and `openssl` are resolved through PATH. Production HTTPS uses curl's certificate verification, HTTPS-only redirects and bounded requests. Explicit loopback HTTP supports local fixtures without redirects for asset downloads.
 
 Installers handle raw files, tar.gz and ZIP single executables, and unpacked ZIP trees. Archive paths must be portable relative paths. Directory ZIP installs support contained symbolic links on POSIX. A successful version probe activates one complete generation by atomic selector replacement. Failed installs keep the previous generation active. Existing generations are retained because a caller may still use a returned executable path. Use a managed directory writable only by the current account.
 
-This library exposes explicit executable paths. CLI consumers supply those paths to their subprocesses and choose any child PATH changes they need. Interactive prompts, persistent version caching, automatic asset-prefix fallback, and in-place application self-update are outside the library's current API.
+This library exposes explicit executable paths. CLI consumers supply those paths to their subprocesses and choose any child PATH changes they need. Interactive prompts, persistent version caching, and automatic asset-prefix fallback for dependency installers are outside the library's current API.
+
+## Self-update
+
+`self_update(channel, current, executable, cancel)` replaces `executable` with the latest release of `channel` and returns `Current` or `Installed`. It reads the newest tag from the release redirect, then downloads `<repository>_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows), falling back to the executable's own name as the prefix. The new file takes the previous permissions and is renamed over it, so a failure leaves the previous file in place. Releases are not checksum verified. The channel base is HTTPS, or HTTP on a loopback host.
+
+`running_executable()` returns the canonical path of the running program. Both need the `SelfSys` service, so the dependency entry needs `allow_ffi: true`. Windows is unsupported.
 
 ## Development
 

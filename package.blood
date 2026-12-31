@@ -2,6 +2,10 @@ Package {
     name: "cli_deps"
     toolchain: "0.0.26"
     caps: [.Fs, .Env, .Process]
+    ffi: Ffi {
+        symbols: ["cli_deps_executable", "cli_deps_replace"]
+        common: Link { c_sources: ["self_update.c"] }
+    }
     test_caps: [.Clock, .Scheduler]
     deps: [Dep { name: "tar", source: .Blood }, Dep { name: "zip", source: .Blood }]
 }

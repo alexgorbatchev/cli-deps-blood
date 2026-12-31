@@ -1,0 +1,53 @@
+namespace cli_deps
+
+test "release bases are HTTPS or loopback HTTP without credentials, query or fragment" {
+    let good = ["https://github.com", "https://mirror.example/api/", "http://127.0.0.1:9", "http://localhost:80",
+        "http://[::1]:80"]
+    for base in good {
+        assert (try self_releases(SelfChannel { owner: "o", repository: "r", base: base.clone() })).is_ok()
+    }
+    let bad = ["http://example.com", "http://127.example.com", "https://user@example.com",
+        "https://host?q", "https://host#f", "ftp://host", "https://"]
+    for base in bad {
+        assert (try self_releases(SelfChannel { owner: "o", repository: "r", base: base.clone() })).is_err()
+    }
+    assert (try self_releases(SelfChannel { owner: "..", repository: "r" })).is_err()
+}
+
+@target(os: "macos", os: "linux")
+test "self update replaces only the named executable, and only with a newer complete release" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli-deps-self-update")?
+        defer { try { std.r#test.TempDir.close(move temp)? } catch { _ => { assert false } } }
+        let command = std.sys.command(tool("python3")?)
+        command.args = [std.sys.Fs.resolve("tests/release_fixture.py")?]
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let readiness = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut readiness, 5000000000)? > 0
+        let port = readiness.to_str()?.trim()
+        let channel = SelfChannel { owner: "fixtures", repository: "tools", base: "http://127.0.0.1:${port}" }
+        let app = temp.join("app")?
+        std.sys.write_text(app, "previous")?
+        provide { SelfSys } {
+            assert self_update(channel, "2.1.0", app)? is .Current
+            assert self_update(channel, "v2.2.0", app)? is .Current
+            assert std.sys.Fs.read_text(app)? == "previous"
+            assert self_update(channel, "1.0.0", app)? is .Installed { .. }
+            assert std.sys.Fs.read_text(app)?.contains("2.1.0")
+            assert std.sys.Fs.list(temp.path())?.len() == 1
+            let other = temp.join("other")?
+            std.sys.write_text(other, "previous")?
+            let missing = try { let _ = self_update(channel, "1.0.0", other)?; false } catch {
+                SelfError.Asset { last: .Status { code: 404 }, .. } => true,
+                error => fail error,
+            }
+            assert missing
+            assert std.sys.Fs.read_text(other)? == "previous"
+            assert std.sys.Fs.list(temp.path())?.len() == 2
+            assert running_executable()?.contains("/")
+        }
+    }
+}

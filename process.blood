@@ -2,6 +2,7 @@
 namespace cli_deps
 
 priv const CANCEL_POLL_NS: u64 = 20000000
+priv const TERMINATION_GRACE_NS: u64 = 5000000000
 
 priv fn check_cancel(cancel: Option<view std.tasks.CancelSource>) fails { Error } {
     if cancel is .Some(source) {
@@ -9,12 +10,12 @@ priv fn check_cancel(cancel: Option<view std.tasks.CancelSource>) fails { Error 
     }
 }
 
-priv fn run(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>) -> std.sys.BytesOutput
+priv fn run(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>, graceful: bool = false) -> std.sys.BytesOutput
     needs { std.sys.Process } fails { Error } {
     check_cancel(cancel)?
     let result = try {
         if cancel.is_none() { std.sys.run_bytes(command, limit)? }
-        else { capture(command, limit, cancel)? }
+        else { capture(command, limit, cancel, graceful)? }
     } catch {
         std.sys.IoError { .. } => {
             check_cancel(cancel)?
@@ -29,13 +30,15 @@ priv fn run(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.
     fail Error.CommandFailed { program: command.program.clone() }
 }
 
-priv fn capture(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>)
+priv fn capture(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>, graceful: bool = false)
     -> std.sys.BytesOutput from {} needs { std.sys.Process } fails { Error, std.sys.IoError } {
     let deadline = std.perf.now_ns().saturating_add(command.timeout_ns)
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?
     defer std.sys.IoChild.abort(move child)
+    let finished = false
+    defer if graceful && !finished { terminate_group(mut child) }
     let stdout = std.bytes.Bytes.new()
     let stderr = std.bytes.Bytes.new()
     let stdout_eof = false
@@ -68,9 +71,37 @@ priv fn capture(command: std.sys.Command, limit: u64, cancel: Option<view std.ta
         let remaining = deadline.saturating_sub(std.perf.now_ns())
         if remaining == 0 { return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true } }
         if child.wait_within(std.num.min(remaining, CANCEL_POLL_NS))? is .Some(status) {
+            finished = true
             return std.sys.BytesOutput {
                 status, stdout: std.bytes.Bytes.into_vec(move stdout), stderr: std.bytes.Bytes.into_vec(move stderr),
             }
         }
     }
+}
+
+/// Asks an abandoned command's process group to stop and gives it time to clean up.
+/// The caller's abort kills whatever remains.
+priv fn terminate_group(mut child: std.sys.IoChild) needs { std.sys.Process } {
+    if std.os.windows() { return }
+    let pid = child.pid()
+    if pid == 0 || !signal_group("TERM", pid) { return }
+    let deadline = std.perf.now_ns().saturating_add(TERMINATION_GRACE_NS)
+    let scratch = std.bytes.Bytes.new()
+    while std.perf.now_ns() < deadline {
+        let _ = try child.read_stdout_within(mut scratch, CANCEL_POLL_NS)
+        let _ = try child.read_stderr_within(mut scratch, 0)
+        scratch.clear()
+        let _ = try child.try_wait()
+        if !signal_group("0", pid) { return }
+    }
+}
+
+/// Whether the signal reached a member of the group that `pid` leads.
+priv fn signal_group(signal: str, pid: u32) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("/bin/kill")
+    command.args = ["-s", signal.clone(), "--", "-$pid"]
+    command.timeout_ns = 2000000000u64
+    let result = try std.sys.run_bytes(command, 4096)
+    let .Ok(output) = result else { return false }
+    output.status is .Code { code: 0 }
 }

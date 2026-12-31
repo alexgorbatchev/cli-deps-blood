@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT
+namespace cli_deps
+
+pub shareable extern service SelfSys {
+    fn executable(mut out: [u8]) -> i64 fails { std.os.Errno } = "cli_deps_executable"
+    fn replace(staged: [u8], target: [u8]) -> i32 fails { std.os.Errno } = "cli_deps_replace"
+}
+
+/// Where a program's releases are published. `base` is HTTPS, or HTTP on a loopback host.
+pub struct SelfChannel {
+    pub owner: str,
+    pub repository: str,
+    pub base: str = "https://github.com",
+}
+
+pub enum SelfOutcome {
+    Current
+    Installed { version: str }
+}
+
+/// Why one release asset could not be installed.
+@derive(Copy, Show)
+pub enum AssetFailure {
+    Transport
+    Status { code: u64 }
+    Missing
+    Archive
+}
+
+@derive(Show)
+pub enum SelfError {
+    InvalidBase
+    InvalidName
+    Discovery
+    Connect { url: str }
+    /// Both published asset names failed. `name` is the executable looked for.
+    Asset { first_url: str, first: AssetFailure, last_url: str, last: AssetFailure, name: str, tag: str }
+    Filesystem { path: str, detail: str }
+    Unsupported
+    Cancelled
+}
+
+/// The canonical path of the running executable.
+pub fn running_executable() -> str needs { SelfSys } fails { SelfError } {
+    let buffer = Vec.filled(8192, 0u8)
+    let length = try { SelfSys.executable(mut buffer.items.slice_mut(0, 8192))? } catch {
+        std.os.Errno { .. } => fail SelfError.Unsupported,
+    }
+    try { std.text.from_utf8_slice(buffer.view_of()[0..length.to_u64()])? } catch {
+        std.Malformed { .. } => fail SelfError.Unsupported,
+    }
+}
+
+/// Replaces `executable` with the latest release of `channel` unless `current` already covers it.
+/// The previous file stays in place until the new one is complete.
+pub fn self_update(channel: SelfChannel, current: str, executable: str,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> SelfOutcome
+    needs { SelfSys, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SelfError } {
+    let root = self_releases(channel)?
+    let tag = self_latest(channel, root, cancel)?
+    let version = strip_v(tag)
+    let running = strip_v(current)
+    if running != "dev" && !running.is_empty() && meets_minimum(running, version) { return .Current }
+    let parent = try { std.path.parent(executable)? } catch {
+        std.NotFound {} => fail SelfError.Filesystem { path: executable.clone(), detail: "executable has no directory" },
+    }
+    let name = try { std.path.file_name(executable)? } catch { std.NotFound {} => fail SelfError.InvalidName }
+    if !safe_segment(name) { fail SelfError.InvalidName }
+    let (pid, nonce) = std.sys.Fs.temp_seed("self-update")
+    let stage = std.path.join(parent, ".self-update-${std.text.show(pid)}-${std.text.show(nonce)}")
+    try { std.sys.Fs.create_dir_mode(stage, 0o700)? } catch {
+        std.sys.IoError { kind, .. } => fail SelfError.Filesystem { path: stage.clone(), detail: kind.message() },
+    }
+    defer remove_stage(stage)
+    let staged = std.path.join(stage, name)
+    install_asset(channel, root, tag, name, stage, staged, cancel)?
+    self_cancel(cancel)?
+    try { let _ = SelfSys.replace(std.bytes.of_str(staged).view_of(), std.bytes.of_str(executable).view_of())? } catch {
+        std.os.Errno { .. } => fail SelfError.Filesystem { path: executable.clone(), detail: "cannot replace the executable" },
+    }
+    .Installed { version: version.clone() }
+}
+
+priv fn remove_stage(path: str) needs { std.sys.Fs } {
+    // A leftover staging directory is preferable to masking the update's own outcome.
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn strip_v(value: str) -> str {
+    let at = 0u64
+    while at < value.len() && value.byte(at) == 'v' { at += 1 }
+    value[at..].clone()
+}
+
+priv fn self_cancel(cancel: Option<view std.tasks.CancelSource>) fails { SelfError } {
+    if cancel is .Some(source) && source.is_cancelled() { fail SelfError.Cancelled }
+}
+
+priv fn loopback(authority: str) -> bool {
+    let host = if authority.starts_with("[::1]") { "[::1]" } else { authority.split(":")[0].clone() }
+    host == "localhost" || host == "[::1]" || (host.starts_with("127.") && host.split(".").len() == 4)
+}
+
+priv fn self_releases(channel: SelfChannel) -> str fails { SelfError } {
+    if !safe_name(channel.owner) || !safe_name(channel.repository) { fail SelfError.InvalidName }
+    let base = channel.base.clone()
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    let secure = base.starts_with("https://")
+    if !secure && !base.starts_with("http://") { fail SelfError.InvalidBase }
+    let rest = base[if secure { 8u64 } else { 7u64 }..].clone()
+    let authority = rest.split("/")[0].clone()
+    if authority.is_empty() || rest.contains("@") || rest.contains("?") || rest.contains("#") || rest.contains(" ")
+        || (!secure && !loopback(authority)) {
+        fail SelfError.InvalidBase
+    }
+    "$base/${channel.owner}/${channel.repository}/releases"
+}
+
+priv fn safe_name(value: str) -> bool {
+    if value.is_empty() || value == "." || value == ".." { return false }
+    for at in 0..value.len() {
+        let c = value.byte(at)
+        if !alnum(c) && c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+priv struct Response {
+    exit_ok: bool,
+    output: str,
+}
+
+priv fn self_curl(root: str, extra: Vec<str>, url: str, cancel: Option<view std.tasks.CancelSource>) -> Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SelfError } {
+    self_cancel(cancel)?
+    let .Some(path) = std.sys.which("curl", .BinaryOnly) else { fail SelfError.Connect { url: url.clone() } }
+    let command = std.sys.command(path)
+    let local = root.starts_with("http://")
+    let protocol = if local { "=http" } else { "=http,https" }
+    command.args = ["--disable", "--silent", "--globoff", "--proto", protocol.clone(), "--proto-redir",
+        if local { "=http" } else { "=https" }, "--connect-timeout", "15", "--max-redirs", "10"]
+    if local { command.args.push("--noproxy"); command.args.push("*") }
+    for arg in extra { command.args.push(arg.clone()) }
+    command.args.push("--url")
+    command.args.push(url.clone())
+    command.timeout_ns = 301000000000u64
+    let out = try { capture(command, 8192, cancel)? } catch {
+        Error.Cancelled => fail SelfError.Cancelled,
+        _ => fail SelfError.Connect { url: url.clone() },
+    }
+    self_cancel(cancel)?
+    Response {
+        exit_ok: !out.truncated && !out.timed_out && (out.status is .Code { code: 0 }),
+        output: std.text.from_utf8_lossy(out.stdout.view_of()),
+    }
+}
+
+priv fn self_latest(channel: SelfChannel, root: str, cancel: Option<view std.tasks.CancelSource>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SelfError } {
+    let url = "$root/latest"
+    let sink = if std.os.windows() { "NUL" } else { "/dev/null" }
+    let reached = false
+    for head in [true, false] {
+        let extra: Vec<str> = ["--max-time", "15", "--output", sink.clone(), "--write-out", "%{http_code} %{redirect_url}"]
+        if head { extra.push("--head") }
+        let response = self_curl(root, extra, url, cancel)?
+        if !response.exit_ok { continue }
+        reached = true
+        let parts = response.output.split(" ")
+        if parts.len() == 2 && (parts[0] == "301" || parts[0] == "302" || parts[0] == "303") {
+            let segments = parts[1].split("?")[0].split("/")
+            let tag = segments[segments.len() - 1].clone()
+            if safe_segment(tag) { return move tag }
+        }
+    }
+    if !reached { fail SelfError.Connect { url: url.clone() } }
+    fail SelfError.Discovery
+}
+
+priv fn asset_platform() -> (str, str, str) needs { std.sys.Env } fails { SelfError } {
+    let platform = try { host_platform()? } catch { _ => fail SelfError.Unsupported }
+    match platform {
+        .MacArm64 => ("darwin", "arm64", "tar.gz"),
+        .MacAmd64 => ("darwin", "amd64", "tar.gz"),
+        .LinuxArm64 => ("linux", "arm64", "tar.gz"),
+        .LinuxAmd64 => ("linux", "amd64", "tar.gz"),
+        .WindowsArm64 => ("windows", "arm64", "zip"),
+        .WindowsAmd64 => ("windows", "amd64", "zip"),
+    }
+}
+
+priv fn install_asset(channel: SelfChannel, root: str, tag: str, name: str, stage: str, dest: str,
+    cancel: Option<view std.tasks.CancelSource>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SelfError } {
+    let (os, arch, extension) = asset_platform()?
+    let bare = if name.ends_with(".exe") { name[..name.len() - 4].clone() } else { name.clone() }
+    let suffix = "_${strip_v(tag)}_${os}_${arch}.$extension"
+    let first_url = "$root/download/$tag/${channel.repository}$suffix"
+    let last_url = "$root/download/$tag/$bare$suffix"
+    let first = try_asset(root, first_url, name, stage, dest, extension, cancel)?
+    let .Some(first) = first else { return }
+    let last = try_asset(root, last_url, name, stage, dest, extension, cancel)?
+    let .Some(last) = last else { return }
+    fail SelfError.Asset { first_url: move first_url, first, last_url: move last_url, last, name: name.clone(), tag: tag.clone() }
+}
+
+/// `.None` once `dest` holds the new executable.
+priv fn try_asset(root: str, url: str, name: str, stage: str, dest: str, extension: str,
+    cancel: Option<view std.tasks.CancelSource>) -> Option<AssetFailure>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { SelfError } {
+    let download = std.path.join(stage, ".archive")
+    let response = self_curl(root, ["--location", "--max-time", "300", "--max-filesize", "134217728",
+        "--output", download.clone(), "--write-out", "%{http_code}"], url, cancel)?
+    if !response.exit_ok { return .Some(.Transport) }
+    let code = try { std.num.parse_u64(response.output)? } catch { std.Malformed { .. } | std.Overflow => 0u64 }
+    if code != 200 { return .Some(.Status { code }) }
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(download, DOWNLOAD_LIMIT)? } catch {
+        std.sys.IoError { .. } => return .Some(.Archive),
+    }
+    let release = Release {
+        channel: Channel { owner: "release", repository: "release" }, tag: "v0", asset: name.clone(),
+        entry: name.clone(), archive: if extension == "zip" { .Zip } else { .TarGzip }, checksum: .Sha256(""),
+    }
+    try { unpack(release, data.view_of(), stage, dest, cancel)? } catch {
+        Error.Cancelled => fail SelfError.Cancelled,
+        Error.BadArchive => return .Some(.Missing),
+        std.sys.IoError { kind, path } => fail SelfError.Filesystem { path: path.clone(), detail: kind.message() },
+        Error.InvalidInput { .. } | Error.UnsupportedPlatform | Error.InstallDenied | Error.NoInstaller { .. } | Error.Missing { .. }
+            | Error.Unsatisfied { .. } | Error.CommandFailed { .. } | Error.ReleaseFailed | Error.ChecksumMismatch => return .Some(.Archive),
+    }
+    .None
+}

@@ -25,6 +25,15 @@ def tar_gzip():
     return buffer.getvalue()
 
 
+def self_update_archive():
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        info = tarfile.TarInfo("app")
+        info.size = len(PROGRAM)
+        archive.addfile(info, io.BytesIO(PROGRAM))
+    return buffer.getvalue()
+
+
 def zip_tree(conflict=False):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -73,6 +82,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         name = self.path[len(prefix):]
         data = MANIFEST if name == "SHA2-256SUMS" else ASSETS.get(name)
+        # A program published under its own name rather than the repository's.
+        if name.startswith("app_2.1.0_") and name.endswith(".tar.gz"):
+            data = self_update_archive()
         if data is None:
             self.send_error(404)
             return

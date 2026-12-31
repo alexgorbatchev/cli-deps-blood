@@ -115,7 +115,7 @@ test "live cancellation interrupts the initial probe and skips fallback and inst
 }
 
 @target(os: "macos", os: "linux")
-test "live cancellation skips package admission or waits for the managed transaction" {
+test "live cancellation skips package admission or interrupts the running transaction" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("cli-deps-cancel-package")?
         defer std.r#test.TempDir.close(move temp)?
@@ -149,7 +149,8 @@ test "live cancellation skips package admission or waits for the managed transac
                 assert std.tasks.Task.join(move watcher)?
                 assert failure is .Some(Error.Cancelled {})
             }
-            assert std.sys.Fs.exists(temp.join("finished")?)?
+            assert std.sys.Fs.exists(temp.join("terminated")?)?
+            assert !std.sys.Fs.exists(temp.join("finished")?)?
             assert !std.sys.Fs.exists(probe)?
 
             // A successful manager must pass the same source to the final probe.

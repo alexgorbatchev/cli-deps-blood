@@ -101,6 +101,12 @@ priv fn loopback(authority: str) -> bool {
     host == "localhost" || host == "[::1]" || (host.starts_with("127.") && host.split(".").len() == 4)
 }
 
+/// Rejects a channel an update could not use, so a caller can say so before it
+/// announces a check.
+pub fn check_channel(channel: SelfChannel) fails { SelfError } {
+    let _ = self_releases(channel)?
+}
+
 priv fn self_releases(channel: SelfChannel) -> str fails { SelfError } {
     if !safe_name(channel.owner) || !safe_name(channel.repository) { fail SelfError.InvalidName }
     let base = channel.base.clone()

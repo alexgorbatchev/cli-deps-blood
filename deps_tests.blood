@@ -133,7 +133,8 @@ test "package install and update require permission and recheck the selected exe
 
             write_new("${provider}.fail", std.bytes.of_str(""), 0o600)?
             let failed = try { update(dep, bin, .AllowInstall)?; false } catch {
-                Error.CommandFailed { program } => program == provider, error => fail error,
+                Error.CommandFailed { program, status, stderr } => program == provider && status == "exit status: 7" && stderr == "",
+                error => fail error,
             }
             assert failed
         }
@@ -289,4 +290,13 @@ test "a satisfying PATH copy takes precedence over the managed fallback" {
             assert executable(upgraded, managed)? == managed_exe
         }
     }
+}
+
+test "a failed command keeps the line of diagnostics worth showing" {
+    assert sanitize_stderr("") == ""
+    assert sanitize_stderr("Downloading\nError: no formula\n") == "Error: no formula"
+    assert sanitize_stderr("WARNING: x\nERROR: denied\nmore") == "ERROR: denied"
+    assert sanitize_stderr("Traceback (most recent call last):\n  File \"a\", line 1\nValueError: bad") == "ValueError: bad"
+    assert sanitize_stderr("start\npanic: boom\ngoroutine 1") == "panic: boom"
+    assert sanitize_stderr("Error: x\n    at f (a.js:1)\n    at g (b.js:2)") == "Error: x"
 }

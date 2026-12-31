@@ -27,7 +27,49 @@ priv fn run(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.
     if !result.truncated && !result.timed_out && result.status is .Code { code: 0 } {
         return move result
     }
-    fail Error.CommandFailed { program: command.program.clone() }
+    let status = match result.status {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => "signal: $number",
+        .Unknown => "",
+    }
+    fail Error.CommandFailed {
+        program: command.program.clone(), status: move status,
+        stderr: sanitize_stderr(std.text.from_utf8_lossy(result.stderr.view_of())),
+    }
+}
+
+/// The one line of a failed command's diagnostics worth showing: a Python exception, an
+/// `ERROR:` or `panic:` line, a message without its stack frames, or else the last line.
+pub fn sanitize_stderr(stderr: str) -> str {
+    let raw = stderr.trim()
+    let lines: Vec<str> = []
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { lines.push(trimmed.clone()) }
+    }
+    if lines.is_empty() { return "" }
+    if raw.contains("Traceback (most recent call last):") {
+        let found = raw.clone()
+        for line in lines {
+            if !line.starts_with("File ") && !line.starts_with("Traceback") { found = line.clone() }
+        }
+        return move found
+    }
+    let at = try raw.find("ERROR:")
+    if at is .Ok(start) {
+        let tail = raw[start..].clone()
+        let first = tail.split("\n")
+        return first[0].trim().clone()
+    }
+    if raw.contains("panic:") {
+        for line in lines { if line.starts_with("panic:") { return line.clone() } }
+    }
+    if raw.contains("\n    at ") || raw.contains("\n\tat ") {
+        let kept: Vec<str> = []
+        for line in lines { if !line.starts_with("at ") { kept.push(line.clone()) } }
+        return std.text.join(kept, " ")
+    }
+    lines[lines.len() - 1].clone()
 }
 
 priv fn capture(command: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>, graceful: bool = false)

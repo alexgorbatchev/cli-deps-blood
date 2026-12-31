@@ -9,7 +9,9 @@ pub enum Error {
     NoInstaller { name: str }
     Missing { name: str }
     Unsatisfied { name: str }
-    CommandFailed { program: str }
+    /// `status` and `stderr` are filled for a command that ran and failed: `exit status: 1` or
+    /// `signal: 9`, and the one line of its diagnostics worth showing.
+    CommandFailed { program: str, status: str = "", stderr: str = "" }
     ReleaseFailed
     ChecksumMismatch
     BadArchive

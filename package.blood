@@ -1,6 +1,6 @@
 Package {
     name: "cli_deps"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Fs, .Env, .Process]
     ffi: Ffi {
         symbols: ["cli_deps_executable", "cli_deps_replace"]

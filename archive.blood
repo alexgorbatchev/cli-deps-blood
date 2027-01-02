@@ -76,7 +76,7 @@ priv fn unpack_zip(wanted: str, data: [u8], stage: str, dest: str, tree: bool,
     let opts = zip.Options {
         max_archive_bytes: DOWNLOAD_LIMIT, max_entries: 20000,
         max_entry_bytes: DOWNLOAD_LIMIT, max_inflate_bytes: DOWNLOAD_LIMIT,
-        max_inflated_bytes: EXPANDED_LIMIT,
+        max_inflated_bytes: EXPANDED_LIMIT, validate_paths: false,
     }
     let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
         _ => fail Error.BadArchive,
